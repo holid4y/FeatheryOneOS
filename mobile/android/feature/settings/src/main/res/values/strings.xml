@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_title">Settings</string>
+    <string name="settings_back">Back</string>
+    <string name="settings_pc">Paired PC</string>
+    <string name="settings_test">Test connection</string>
+    <string name="settings_test_ok">Replied in %1$d ms</string>
+    <string name="settings_test_fail">No reply</string>
+    <string name="settings_unpair">Unpair this phone</string>
+    <string name="settings_unpair_detail">The PC stops accepting this phone until it is paired again.</string>
+    <string name="settings_unpair_question">Unpair from %1$s?</string>
+    <string name="settings_unpair_confirm">Unpair</string>
+    <string name="settings_cancel">Cancel</string>
+    <string name="settings_home">On Home</string>
+    <string name="settings_control_replay">Save replay</string>
+    <string name="settings_control_mic">Microphone</string>
+    <string name="settings_control_lock">Lock</string>
+    <string name="settings_control_theme">Light or dark theme</string>
+    <string name="settings_control_wallpaper">Wallpaper</string>
+    <string name="settings_control_volume">Volume and audio output</string>
+    <string name="settings_control_power">Shut down and restart</string>
+    <string name="settings_look">Appearance</string>
+    <string name="settings_follow_pc">Use the PC colors</string>
+    <string name="settings_follow_pc_detail">The app follows the desktop wallpaper palette, including light or dark.</string>
+    <string name="settings_about">About the app</string>
+    <string name="settings_licenses">Licenses</string>
+    <string name="settings_licenses_detail">Fonts and icons used in the app</string>
+    <string name="settings_version">Version %1$s</string>
+
+    <string name="licenses_title">Licenses</string>
+    <string name="licenses_rubik">Rubik, by Hubert and Fischer</string>
+    <string name="licenses_rubik_detail">SIL Open Font License 1.1</string>
+    <string name="licenses_symbols">Material Symbols Rounded, by Google</string>
+    <string name="licenses_symbols_detail">Apache License 2.0</string>
+</resources>

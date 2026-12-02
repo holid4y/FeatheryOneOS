@@ -1,0 +1,45 @@
+diff --git a/src/portals/Screencopy.cpp b/src/portals/Screencopy.cpp
+index c5b0baf..706d2ba 100644
+--- a/src/portals/Screencopy.cpp
++++ b/src/portals/Screencopy.cpp
+@@ -584,6 +584,12 @@ void CScreencopyPortal::SSession::initCallbacks() {
+             if ((PSTREAM->pwVideoInfo.format != pwFromDrmFourcc(FMT) && PSTREAM->pwVideoInfo.format != pwStripAlpha(pwFromDrmFourcc(FMT))) ||
+                 (PSTREAM->pwVideoInfo.size.width != sharingData.frameInfoDMA.w || PSTREAM->pwVideoInfo.size.height != sharingData.frameInfoDMA.h)) {
+                 Debug::log(LOG, "[sc] Incompatible formats, renegotiate stream");
++                if (sharingData.frameInfoDMA.w != PSTREAM->renegW || sharingData.frameInfoDMA.h != PSTREAM->renegH || FMT != PSTREAM->renegFmt) {
++                    PSTREAM->renegW        = sharingData.frameInfoDMA.w;
++                    PSTREAM->renegH        = sharingData.frameInfoDMA.h;
++                    PSTREAM->renegFmt      = FMT;
++                    PSTREAM->dmaBufRetries = 0;
++                }
+                 const auto EXPIRED = std::move(sharingData.frameCallback);
+                 sharingData.status = FRAME_NONE;
+                 g_pPortalManager->m_sPortals.screencopy->m_pPipewire->updateStreamParam(PSTREAM);
+@@ -702,6 +708,12 @@ void CScreencopyPortal::SSession::initCallbacks() {
+             if ((PSTREAM->pwVideoInfo.format != pwFromDrmFourcc(FMT) && PSTREAM->pwVideoInfo.format != pwStripAlpha(pwFromDrmFourcc(FMT))) ||
+                 (PSTREAM->pwVideoInfo.size.width != sharingData.frameInfoDMA.w || PSTREAM->pwVideoInfo.size.height != sharingData.frameInfoDMA.h)) {
+                 Debug::log(LOG, "[sc] Incompatible formats, renegotiate stream");
++                if (sharingData.frameInfoDMA.w != PSTREAM->renegW || sharingData.frameInfoDMA.h != PSTREAM->renegH || FMT != PSTREAM->renegFmt) {
++                    PSTREAM->renegW        = sharingData.frameInfoDMA.w;
++                    PSTREAM->renegH        = sharingData.frameInfoDMA.h;
++                    PSTREAM->renegFmt      = FMT;
++                    PSTREAM->dmaBufRetries = 0;
++                }
+                 const auto EXPIRED = std::move(sharingData.windowFrameCallback);
+                 sharingData.status = FRAME_NONE;
+                 g_pPortalManager->m_sPortals.screencopy->m_pPipewire->updateStreamParam(PSTREAM);
+diff --git a/src/portals/Screencopy.hpp b/src/portals/Screencopy.hpp
+index f57e83a..39c384d 100644
+--- a/src/portals/Screencopy.hpp
++++ b/src/portals/Screencopy.hpp
+@@ -180,6 +180,10 @@ class CPipewireConnection {
+         bool                                  isDMA              = false;
+         uint32_t                              dmaBufRetries      = 0;
+         bool                                  dmaBufFailed       = false;
++        // last frame size/format that triggered a renegotiation; a NEW size
++        // (window resize) is a fresh negotiation and must not eat the DMA-BUF
++        // retry budget meant for a consumer that keeps rejecting modifiers.
++        uint32_t                              renegW = 0, renegH = 0, renegFmt = 0;
+         bool                                  bufferRetryPending = false;
+         uint64_t                              bufferGeneration   = 0;
+ 

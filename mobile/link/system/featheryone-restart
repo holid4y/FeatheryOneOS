@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+case "${1:-}" in
+    bluetooth) unit=bluetooth.service ;;
+    rede)      unit=NetworkManager.service ;;
+    tailscale) unit=tailscaled.service ;;
+    *) echo "service not in the list: ${1:-}" >&2; exit 2 ;;
+esac
+systemctl restart "$unit"
+echo "$unit restarted"

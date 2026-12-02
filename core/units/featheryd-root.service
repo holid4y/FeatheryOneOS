@@ -1,0 +1,11 @@
+[Unit]
+Description=FeatheryOne: root service with fixed actions (exits on its own when idle)
+Requires=featheryd-root.socket
+After=featheryd-root.socket
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/featheryone/featheryd root
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=read-only

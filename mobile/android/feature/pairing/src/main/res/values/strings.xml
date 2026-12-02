@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="pairing_title">Pair with the PC</string>
+    <string name="pairing_intro">The app talks to FeatheryOne on your PC over the tailnet, from any network.</string>
+    <string name="pairing_address_label">PC address</string>
+    <string name="pairing_address_help">The PC name as it shows in the Tailscale app, or its IP.</string>
+    <string name="pairing_address_invalid">That address is not a tailnet name or IP.</string>
+    <string name="pairing_connect">Connect</string>
+    <string name="pairing_auto_help">Phones on your tailnet pair on their own. If the PC asks, a code shows up on its screen.</string>
+    <string name="pairing_code_title">Enter the code</string>
+    <string name="pairing_code_intro">A notification with 6 digits appeared on the screen of %1$s.</string>
+    <string name="pairing_code_label">Code</string>
+    <string name="pairing_code_expires">Valid for %1$d:%2$02d more</string>
+    <string name="pairing_code_expired">The code expired. Ask for another.</string>
+    <string name="pairing_again">Ask for another code</string>
+    <string name="pairing_again_wait">Ask again in %1$d s</string>
+    <string name="pairing_change_address">Change address</string>
+    <string name="pairing_unreachable">Could not reach %1$s. Check that Tailscale is on here and on the PC.</string>
+    <string name="pairing_not_tailnet">%1$s does not point to the tailnet. Use the name or IP the Tailscale app shows.</string>
+</resources>

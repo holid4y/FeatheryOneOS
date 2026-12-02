@@ -1,0 +1,11 @@
+[Unit]
+Description=FeatheryOne: boot into Windows next time (one time only)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/featheryone/featheryone-bootnext windows
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectHome=yes
+ProtectSystem=strict

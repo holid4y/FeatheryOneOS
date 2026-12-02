@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+R="$HOME/.config/quickshell/caelestia"
+S="$HOME/.local/share/featheryone/nexus"
+PAGE="$R/modules/nexus/pages/feathery/FeatheryColours.qml"
+PATCH="$S/nexus-registry.patch"
+
+restart_shell() {
+    while [[ "$(caelestia shell lock isLocked 2>/dev/null)" == "true" ]] \
+        || systemctl --user is-active -q gsr-replay.service; do
+        sleep 30
+    done
+    caelestia shell -k >/dev/null 2>&1 || true
+    sleep 1
+    hyprctl eval 'hl.dispatch(hl.dsp.exec_cmd("caelestia shell -d"))' >/dev/null
+}
+
+shell_ok() {
+    sleep 8
+    pgrep -f 'qs -c caelestia' >/dev/null || return 1
+    ! qs log -c caelestia 2>/dev/null | tail -n 300 \
+        | grep -qE 'Failed to load configuration|nexus/.*(unavailable|is not a type|SyntaxError)|feathery/FeatheryColours\.qml.*(Error|unavailable)'
+}
+
+remove() {
+    if git -C "$R" apply --check -R "$PATCH" 2>/dev/null; then
+        git -C "$R" apply -R "$PATCH"
+    fi
+    rm -rf "$R/modules/nexus/pages/feathery"
+}
+
+force=0
+case "${1:-}" in
+    --remove)
+        remove
+        restart_shell
+        echo "FeatheryOne removed from Nexus."
+        exit 0 ;;
+    --force) force=1 ;;
+    "") ;;
+    *) echo "usage: featheryone-nexus-install [--force | --remove]" >&2; exit 2 ;;
+esac
+
+if [[ $force == 0 ]] && desktop-auto-update status 2>/dev/null | grep -q '^Pendente.*Caelestia shell'; then
+    echo "The Caelestia update is still pending (it lands on the next boot)."
+    echo "Restart the PC and run again; touching the clone now would cancel the prepared update."
+    exit 1
+fi
+if systemctl --user is-active -q gsr-replay.service; then
+    echo "Game running: run again later."
+    exit 1
+fi
+
+if [[ -f "$PAGE" ]] && git -C "$R" apply --check -R "$PATCH" 2>/dev/null; then
+    install -Dm644 "$S/FeatheryColours.qml" "$PAGE"
+    echo "Already integrated: page updated (Quickshell reloads on its own)."
+    exit 0
+fi
+
+if ! git -C "$R" apply --check "$PATCH" 2>/dev/null; then
+    echo "The Nexus registries changed upstream and the patch does not apply cleanly." >&2
+    echo "Nothing was changed. Redo $PATCH against the current files." >&2
+    exit 1
+fi
+
+install -Dm644 "$S/FeatheryColours.qml" "$PAGE"
+git -C "$R" apply "$PATCH"
+restart_shell
+if shell_ok; then
+    echo "Done: Nexus › Appearance › FeatheryOne Colours."
+else
+    echo "The shell did not come up clean: undoing." >&2
+    remove
+    restart_shell
+    exit 1
+fi

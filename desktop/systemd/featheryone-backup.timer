@@ -1,0 +1,10 @@
+[Unit]
+Description=FeatheryOne: check hourly whether the daily backup is due
+
+[Timer]
+OnBootSec=15min
+OnUnitActiveSec=1h
+RandomizedDelaySec=3min
+
+[Install]
+WantedBy=timers.target

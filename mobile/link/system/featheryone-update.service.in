@@ -1,0 +1,9 @@
+[Unit]
+Description=FeatheryOne: system update requested from phone (nobara-sync)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/featheryone/featheryone-update @USER@
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=3h

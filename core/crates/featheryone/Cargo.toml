@@ -1,0 +1,20 @@
+[package]
+name = "featheryone"
+description = "Shared types and rules of the FeatheryOne core: manifest, notices, state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc = "0.2.191"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+toml = "1.2.3"
+zbus = { version = "6.5.0", default-features = false, features = ["tokio"] }
+
+[dev-dependencies]
+zbus = { version = "6.5.0", default-features = false, features = ["tokio", "service"] }
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["rt", "macros", "process", "time", "io-util"] }

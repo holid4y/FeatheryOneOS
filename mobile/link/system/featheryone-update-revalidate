@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+user="${1:?user}"
+libexec=/usr/local/libexec/featheryone
+STALE="Installed packages changed since preparation"
+
+log() { echo "featheryone-update-revalidate: $*"; }
+
+for _ in $(seq 1 60); do
+    pgrep -x 'dnf|dnf5|rpm' >/dev/null || break
+    sleep 5
+done
+
+if systemctl -q is-active featheryone-update.service; then
+    log "update requested by the app is in progress; nothing to do"
+    exit 0
+fi
+
+read -r status started error < <(/usr/bin/nobara-sync update-status --json 2>/dev/null | python3 -Ic '
+import json, sys
+s = json.load(sys.stdin)
+print(s.get("status", "idle"), int(bool(s.get("started"))), (s.get("error") or "").replace(" ", "_") or "-")
+' 2>/dev/null) || { log "update-status unreadable"; exit 0; }
+
+if [[ $status != failed || $started != 0 || ${error//_/ } != "$STALE"* ]]; then
+    log "updater is '$status'; nothing to redo"
+    exit 0
+fi
+
+if systemctl --machine="$user@" --user -q is-active gsr-replay.service 2>/dev/null; then
+    log "game open; preparation is left for the next check"
+    exit 0
+fi
+
+log "the previous preparation went stale; preparing again"
+[[ ${FEATHERYONE_DRY_RUN:-} == 1 ]] && { log "(test) would stop here"; exit 0; }
+exec "$libexec/featheryone-update" "$user" --revalidate

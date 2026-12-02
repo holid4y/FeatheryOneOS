@@ -1,0 +1,24 @@
+#!/usr/bin/bash
+set -uo pipefail
+
+if [[ "${WALLPAPER_SYNC_TRIGGER:-}" == path ]]; then
+    mode=$(jq -r '.palette.mode // "dynamic"' "$HOME/.config/featheryone/settings.json" 2>/dev/null) || mode=dynamic
+    if [[ "$mode" == fixed ]]; then
+        echo "wallpaper-sync: fixed palette (feathery settings: palette.mode=fixed); wallpaper changed, palette kept"
+        exit 0
+    fi
+fi
+
+current_wallpaper() {
+    python3 -c 'import tomllib,sys; print(tomllib.load(open(sys.argv[1],"rb")).get("global",{}).get("last_wallpaper",""))' \
+        "$HOME/.config/waywallen/config.toml" 2>/dev/null
+}
+
+for _ in 1 2 3 4 5; do
+    before=$(current_wallpaper)
+    "$HOME/.local/bin/caelestia-scheme-from-waywallen" "${1:-10}" || exit 1
+    after=$(current_wallpaper)
+    [[ "$before" == "$after" ]] && break
+    echo "wallpaper-sync: wallpaper changed during derivation ($before -> $after); redoing"
+done
+echo "wallpaper-sync: palette derived; apps follow via theme-palette-sync"

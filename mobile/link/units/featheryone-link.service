@@ -1,0 +1,17 @@
+[Unit]
+Description=FeatheryOne Link (PC service for the phone app)
+Documentation=https://github.com/holid4y/FeatheryOneOS/wiki/Link-service-on-the-PC
+Requires=featheryone-link.socket
+After=featheryone-link.socket
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/featheryone-link serve
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+Nice=5
+MemoryHigh=320M
+MemoryMax=512M
+TasksMax=256
+TimeoutStopSec=10

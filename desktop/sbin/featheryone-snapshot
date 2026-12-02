@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime as dt
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HELP_DESCRIPTION = "featheryone-snapshot: FeatheryOne Timeshift snapshots (runs as root)."
+
+KEEP = {"pre-dnf": 5, "pre-build": 5, "pre-restore": 3, "manual": 10}
+LOG = Path("/var/log/featheryone-snapshot.log")
+TOP = Path(f"/run/featheryone-top.{os.getpid()}")
+SNAPDIR = TOP / "timeshift-btrfs/snapshots"
+FORBIDDEN = {"/", "/usr", "/etc", "/var", "/boot", "/home", "/opt", "/usr/lib", "/usr/lib64",
+             "/usr/bin", "/usr/share", "/root", "/srv", "/run", "/proc", "/sys", "/dev", "/tmp"}
+
+def log(msg: str, *, quiet: bool = False) -> None:
+    line = f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} {msg}"
+    try:
+        with LOG.open("a") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+    if not quiet:
+        print(msg, file=sys.stderr)
+
+def root_uuid() -> str:
+    out = subprocess.run(["findmnt", "-no", "UUID,FSTYPE", "/"], capture_output=True, text=True, check=True).stdout.split()
+    if len(out) != 2 or out[1] != "btrfs":
+        raise SystemExit("the root is not btrfs; nothing to do")
+    return out[0]
+
+@contextlib.contextmanager
+def top_level():
+    TOP.mkdir(mode=0o700, exist_ok=True)
+    mounted_here = False
+    if not os.path.ismount(TOP):
+        subprocess.run(["mount", "-o", "ro,subvolid=5", f"UUID={root_uuid()}", str(TOP)], check=True)
+        mounted_here = True
+    try:
+        yield TOP
+    finally:
+        if mounted_here:
+            subprocess.run(["umount", str(TOP)], check=False)
+            with contextlib.suppress(OSError):
+                TOP.rmdir()
+
+def snapshots() -> list[dict]:
+    items = []
+    with top_level():
+        if not SNAPDIR.is_dir():
+            return items
+        for d in sorted(SNAPDIR.iterdir()):
+            info = d / "info.json"
+            try:
+                data = json.loads(info.read_text())
+            except (OSError, ValueError):
+                continue
+            comments = data.get("comments", "")
+            m = re.match(r"featheryone:([a-z0-9-]+)", comments)
+            items.append({
+                "name": d.name,
+                "created": int(data.get("created", "0") or 0),
+                "tags": data.get("tags", "").split(),
+                "comments": comments,
+                "kind": m.group(1) if m else None,
+            })
+    return items
+
+def timeshift(*args: str, timeout: int = 180) -> subprocess.CompletedProcess:
+    return subprocess.run(["timeshift", *args, "--scripted"], capture_output=True, text=True, timeout=timeout)
+
+def create(kind: str, note: str = "", *, quiet: bool = False) -> str | None:
+    if not re.fullmatch(r"[a-z0-9-]+", kind):
+        raise SystemExit(f"invalid type: {kind!r}")
+    comment = f"featheryone:{kind} {note}".strip()[:200]
+    for attempt in (1, 2):
+        try:
+            r = timeshift("--create", "--tags", "O", "--comments", comment)
+        except subprocess.TimeoutExpired:
+            log(f"create {kind}: timeshift did not answer in 180 s", quiet=quiet)
+            return None
+        m = re.search(r"Tagged snapshot '([^']+)'", r.stdout)
+        if r.returncode == 0 and m:
+            log(f"create {kind}: {m.group(1)} ({comment})", quiet=quiet)
+            prune(kind, quiet=quiet)
+            return m.group(1)
+        if attempt == 1:
+            time.sleep(8)
+    log(f"create {kind}: FAILED: {(r.stdout + r.stderr).strip()[-300:]}", quiet=quiet)
+    return None
+
+def prune(kind: str, keep: int | None = None, *, quiet: bool = False) -> None:
+    keep = KEEP.get(kind, 5) if keep is None else keep
+    ours = sorted((s for s in snapshots() if s["kind"] == kind), key=lambda s: s["name"])
+    for s in ours[:-keep] if keep > 0 else ours:
+        r = timeshift("--delete", "--snapshot", s["name"])
+        log(f"prune {kind}: {'removed' if r.returncode == 0 else 'FAILED to remove'} {s['name']}", quiet=quiet)
+
+def cmd_list(as_json: bool) -> None:
+    items = snapshots()
+    if as_json:
+        print(json.dumps(items, ensure_ascii=False, indent=2))
+        return
+    for s in items:
+        when = dt.datetime.fromtimestamp(s["created"]).strftime("%Y-%m-%d %H:%M")
+        tags = ",".join(s["tags"]) or "-"
+        print(f"{s['name']}  {when}  {tags:<14} {s['comments']}")
+
+def dnf_hook() -> int:
+    try:
+        note = ""
+        with contextlib.suppress(OSError):
+            raw = Path(f"/proc/{os.getppid()}/cmdline").read_bytes().split(b"\0")
+            note = " ".join(a.decode(errors="replace") for a in raw if a)[:120]
+        create("pre-dnf", note, quiet=True)
+        print("FeatheryOne: pre-dnf snapshot created (featheryone-snapshot list)", file=sys.stderr)
+    except Exception as e:
+        log(f"dnf-hook: error {e!r}", quiet=True)
+    return 0
+
+def restore_path(snap: str, paths: list[str], yes: bool) -> int:
+    if not re.fullmatch(r"\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d", snap):
+        raise SystemExit(f"invalid snapshot name: {snap!r}")
+    norm = []
+    for p in paths:
+        q = os.path.normpath(p)
+        if not q.startswith("/") or q in FORBIDDEN or q.count("/") < 2 and q not in ("/etc/fstab", "/etc/environment"):
+            raise SystemExit(f"path too broad or relative: {p!r} (for the whole root use Timeshift's restore)")
+        norm.append(q)
+    changed_lib = False
+    with top_level():
+        base = SNAPDIR / snap / "@"
+        if not base.is_dir():
+            raise SystemExit(f"snapshot not found: {snap}")
+        plan = []
+        for q in norm:
+            src = base / q.lstrip("/")
+            if not (src.exists() or src.is_symlink()):
+                raise SystemExit(f"{q} does not exist in snapshot {snap}")
+            isdir = src.is_dir() and not src.is_symlink()
+            plan.append((q, str(src) + ("/" if isdir else ""), q + ("/" if isdir else "")))
+        for q, s, d in plan:
+            r = subprocess.run(["rsync", "-aHAX", "--delete", "--dry-run", "--itemize-changes", s, d],
+                               capture_output=True, text=True)
+            changes = [l for l in r.stdout.splitlines() if l.strip()]
+            print(f"== {q}: {len(changes)} change(s)")
+            for l in changes[:60]:
+                print("  " + l)
+            if len(changes) > 60:
+                print(f"  … {len(changes) - 60} more")
+        if not yes:
+            print("\n(dry run) to apply: featheryone-snapshot restore-path", snap, *norm, "--yes")
+            return 0
+        pre = create("pre-restore", f"before restoring {' '.join(norm)} from {snap}")
+        if not pre:
+            print("could not create the pre-restore snapshot; nothing was changed", file=sys.stderr)
+            return 1
+        for q, s, d in plan:
+            r = subprocess.run(["rsync", "-aHAX", "--delete", s, d])
+            log(f"restore-path {snap} {q}: rsync exited with {r.returncode}")
+            if r.returncode:
+                print(f"failed at {q}; the previous state is in snapshot {pre}", file=sys.stderr)
+                return 1
+            changed_lib |= q.startswith(("/usr/local", "/usr/lib"))
+    if changed_lib:
+        subprocess.run(["ldconfig"], check=False)
+    print(f"restored. The previous state is in snapshot {pre}.")
+    return 0
+
+def main() -> int:
+    import signal
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    sys.stdout.reconfigure(line_buffering=True)
+    if os.geteuid() != 0:
+        os.execvp("sudo", ["sudo", "-n", sys.argv[0], *sys.argv[1:]])
+    ap = argparse.ArgumentParser(prog="featheryone-snapshot", description=HELP_DESCRIPTION)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("create"); c.add_argument("kind"); c.add_argument("note", nargs="*")
+    sub.add_parser("dnf-hook")
+    p = sub.add_parser("prune"); p.add_argument("kind"); p.add_argument("keep", nargs="?", type=int)
+    l = sub.add_parser("list"); l.add_argument("--json", action="store_true")
+    r = sub.add_parser("restore-path"); r.add_argument("snapshot"); r.add_argument("paths", nargs="+"); r.add_argument("--yes", action="store_true")
+    a = ap.parse_args()
+    if a.cmd == "create":
+        return 0 if create(a.kind, " ".join(a.note)) else 1
+    if a.cmd == "dnf-hook":
+        return dnf_hook()
+    if a.cmd == "prune":
+        prune(a.kind, a.keep)
+        return 0
+    if a.cmd == "list":
+        cmd_list(a.json)
+        return 0
+    return restore_path(a.snapshot, a.paths, a.yes)
+
+if __name__ == "__main__":
+    raise SystemExit(main())

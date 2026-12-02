@@ -1,0 +1,11 @@
+[Unit]
+Description=FeatheryOne: mirror and external backup (disk and server) when due
+Documentation=https://github.com/holid4y/FeatheryOneOS/wiki/Snapshots-and-backups
+After=graphical-session.target network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/feathery auto
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=6h

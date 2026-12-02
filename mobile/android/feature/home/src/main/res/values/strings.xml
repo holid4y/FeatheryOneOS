@@ -1,0 +1,113 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="home_connection_direct">direct</string>
+    <string name="home_connection_relay">relay %1$s</string>
+    <string name="home_connection_offline">no connection</string>
+    <string name="home_latency">%1$s · %2$d ms</string>
+
+    <string name="verdict_connecting">Connecting to the PC</string>
+    <string name="verdict_ok">All good</string>
+    <string name="verdict_ok_detail">No failed services and nothing needing attention.</string>
+    <plurals name="verdict_attention">
+        <item quantity="one">One thing needs attention</item>
+        <item quantity="other">%1$d things need attention</item>
+    </plurals>
+    <string name="verdict_failed">Something failed on the PC</string>
+    <string name="verdict_critical">The PC needs action now</string>
+    <string name="verdict_offline">The PC did not respond</string>
+    <string name="verdict_offline_detail">It may be off, on the login screen or without Tailscale. The numbers below are the last ones received.</string>
+    <string name="verdict_not_tailnet">The saved address does not point to the tailnet. Check Tailscale on this phone.</string>
+    <string name="verdict_retry">Retry</string>
+
+    <string name="tile_cpu">Processor</string>
+    <string name="tile_gpu">Graphics card</string>
+    <string name="tile_memory">Memory</string>
+    <string name="tile_disk">Disk</string>
+    <string name="tile_more_detail">Tap for details</string>
+    <string name="tile_backup">Last backup</string>
+    <string name="tile_backup_none">No data yet</string>
+    <string name="tile_desktop">Desktop</string>
+    <string name="detail_backup_ago">%1$s ago</string>
+    <string name="detail_backup_error">error: %1$s</string>
+    <string name="detail_backup_optional">%1$s (optional)</string>
+    <string name="detail_hyprland">Hyprland</string>
+    <string name="detail_caelestia">Caelestia</string>
+    <string name="detail_waywallen">Waywallen</string>
+    <string name="detail_recorder">Replay recorder</string>
+    <string name="detail_tailscale">Tailscale</string>
+    <string name="state_responding">responding</string>
+    <string name="state_locked">responding, screen locked</string>
+    <string name="state_no_answer">no response</string>
+    <string name="state_running">running</string>
+    <string name="state_stopped">stopped</string>
+    <string name="state_recording">recording</string>
+    <string name="state_direct">direct connection</string>
+    <string name="state_relay">via relay %1$s</string>
+    <string name="state_next_boot">on next boot</string>
+    <string name="home_settings">Settings</string>
+    <string name="power_windows">Windows</string>
+    <string name="power_windows_question">Restart into Windows?</string>
+    <string name="power_windows_confirm">Go to Windows</string>
+    <string name="power_linux">Linux</string>
+    <string name="power_linux_question">Go back to Linux?</string>
+    <string name="power_linux_confirm">Go back to Linux</string>
+    <string name="switch_to_windows">Going to Windows</string>
+    <string name="switch_to_linux">Going back to Linux</string>
+    <string name="switch_reboot">Restarting the PC</string>
+    <string name="switch_leaving_linux">Leaving Linux</string>
+    <string name="switch_leaving_windows">Leaving Windows</string>
+    <string name="switch_restarting">Restarting</string>
+    <string name="switch_waiting_windows">Waiting for Windows</string>
+    <string name="switch_waiting_linux">Waiting for Linux</string>
+    <string name="switch_login_step">Windows at the sign-in screen</string>
+    <string name="switch_login">Sign in to Windows to finish. You can see the PC from here, but not lock it.</string>
+    <string name="switch_elapsed">Started %1$s ago</string>
+    <string name="home_on_windows">On %1$s</string>
+    <string name="home_on_windows_game">On %1$s, playing %2$s</string>
+    <string name="home_windows_login">Nobody has signed in to Windows yet.</string>
+
+    <string name="detail_cpu_temp">Temperature</string>
+    <string name="detail_cpu_usage">Usage</string>
+    <string name="detail_gpu_edge">Temperature</string>
+    <string name="detail_gpu_junction">Junction</string>
+    <string name="detail_gpu_power">Power draw</string>
+    <string name="detail_gpu_vram">Video memory</string>
+    <string name="detail_memory_available">Available</string>
+    <string name="detail_memory_used">In use</string>
+    <string name="detail_disk_free">%1$s free of %2$s</string>
+    <string name="detail_disk_unmounted">Not mounted</string>
+
+    <string name="tile_replay">Save replay</string>
+    <string name="tile_replay_off">No game running</string>
+    <string name="tile_replay_seconds">Last %1$d s of %2$s</string>
+    <string name="tile_game_hint">Tap to save the last %1$d s</string>
+    <string name="tile_mic">Microphone</string>
+    <string name="tile_mic_open">Open</string>
+    <string name="tile_mic_muted">Muted</string>
+    <string name="tile_mic_none">No microphone</string>
+    <string name="tile_lock">Lock</string>
+    <string name="tile_lock_open">Session open</string>
+    <string name="tile_lock_locked">Already locked</string>
+    <string name="tile_theme">Theme</string>
+    <string name="theme_auto">Auto</string>
+    <string name="theme_light">Light</string>
+    <string name="theme_dark">Dark</string>
+    <string name="theme_follow_wallpaper">Follow the wallpaper</string>
+    <string name="theme_more">Appearance and wallpapers</string>
+    <string name="tile_wallpaper">Wallpaper</string>
+    <string name="tile_wallpaper_hint">Previous or next</string>
+    <string name="wallpaper_previous">Previous wallpaper</string>
+    <string name="wallpaper_next">Next wallpaper</string>
+
+    <string name="volume_title">Volume</string>
+    <string name="volume_mute">Mute</string>
+    <string name="volume_unmute">Unmute</string>
+    <string name="volume_outputs">Audio output</string>
+    <string name="outputs_title">Audio output</string>
+
+    <string name="power_off">Shut down</string>
+    <string name="power_reboot">Restart</string>
+    <string name="power_off_question">Shut down the PC?</string>
+    <string name="power_reboot_question">Restart the PC?</string>
+    <string name="power_cancel">Cancel</string>
+</resources>

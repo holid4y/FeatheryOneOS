@@ -1,0 +1,1 @@
+pre_transaction:::enabled=host-only raise_error=0:/usr/local/bin/featheryone-snapshot dnf-hook

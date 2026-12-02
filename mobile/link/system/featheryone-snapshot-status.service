@@ -1,0 +1,9 @@
+[Unit]
+Description=FeatheryOne: snapshot list for the app and feathery status (no sudo)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/featheryone/featheryone-snapshot-export
+NoNewPrivileges=yes
+PrivateNetwork=yes
+TimeoutStartSec=120

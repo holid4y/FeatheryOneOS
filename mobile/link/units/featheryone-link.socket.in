@@ -1,0 +1,12 @@
+[Unit]
+Description=FeatheryOne Link (tailnet port)
+Documentation=https://github.com/holid4y/FeatheryOneOS/wiki/Link-service-on-the-PC
+
+[Socket]
+@LISTEN@
+FreeBind=yes
+NoDelay=yes
+Backlog=64
+
+[Install]
+WantedBy=sockets.target

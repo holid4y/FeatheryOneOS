@@ -1,0 +1,15 @@
+plugins {
+    id("featheryone.android.library")
+    id("featheryone.android.compose")
+}
+
+android {
+    namespace = "dev.featheryone.mobile.settings"
+}
+
+dependencies {
+    implementation(project(":core:data"))
+    implementation(project(":core:designsystem"))
+    implementation(libs.androidx.lifecycle.viewmodel.compose)
+    implementation(libs.androidx.lifecycle.runtime.compose)
+}

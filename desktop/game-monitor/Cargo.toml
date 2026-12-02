@@ -1,0 +1,17 @@
+[package]
+name = "hypr-game-monitor"
+version = "1.0.0"
+edition = "2021"
+description = "Moves game windows to the main monitor on Hyprland and keeps the replay on while a game is open"
+license = "MIT"
+publish = false
+
+[dependencies]
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

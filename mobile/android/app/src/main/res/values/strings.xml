@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">FeatheryOne</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_clips">Clips</string>
+    <string name="nav_files">Files</string>
+    <string name="nav_system">System</string>
+    <string name="tile_replay_label">Save replay</string>
+    <string name="tile_mic_label">Mute PC mic</string>
+    <string name="tile_lock_label">Lock PC</string>
+    <string name="tile_not_paired">No PC paired</string>
+    <string name="tile_offline">PC offline</string>
+    <string name="tile_replay_ready">Last %1$d s</string>
+    <string name="tile_replay_off">No game running</string>
+    <string name="tile_saving">Saving…</string>
+    <string name="tile_saved">Clip saved</string>
+    <string name="tile_not_saved">Not saved</string>
+    <string name="tile_mic_none">No microphone</string>
+    <string name="tile_mic_muted">Muted</string>
+    <string name="tile_mic_open">Open</string>
+    <string name="tile_locked">Locked</string>
+</resources>

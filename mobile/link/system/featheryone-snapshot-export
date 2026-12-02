@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+out=/run/featheryone/snapshots.json
+mkdir -p /run/featheryone
+chmod 0755 /run/featheryone
+/usr/local/bin/featheryone-snapshot list --json > "$out.tmp"
+chmod 0644 "$out.tmp"
+mv -f "$out.tmp" "$out"

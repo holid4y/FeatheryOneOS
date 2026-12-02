@@ -1,0 +1,73 @@
+#!/usr/bin/python3 -I
+import json
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+OUT = Path("/var/lib/featheryone/system-updates.json")
+NOBARA = "/usr/bin/nobara-sync"
+STALE = "Installed packages changed since preparation"
+PACKAGE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+
+def now() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+def packages(output: str) -> list[str]:
+    return sorted({line.strip() for line in output.splitlines() if PACKAGE.match(line.strip())})
+
+def nobara_state(text: str) -> dict:
+    state = json.loads(text)
+    status = state.get("status", "idle")
+    live = state.get("execution", {}).get("mode") == "live"
+    reboot = bool(state.get("recovery_retry_ready")) or status in {"scheduled", "awaiting-boot"} or (
+        status == "ready" and not live)
+    return {"status": status, "message": state.get("message") or "", "reboot_required": reboot}
+
+def load_previous() -> dict:
+    try:
+        data = json.loads(OUT.read_text())
+        return data if isinstance(data, dict) and data.get("schema") == 1 else {}
+    except (OSError, ValueError):
+        return {}
+
+def save(data: dict) -> None:
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    tmp = OUT.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, OUT)
+
+def main(argv: list[str]) -> int:
+    status_only = "--status-only" in argv
+    data = {"schema": 1, "checked": None, "packages": [], "error": None, "nobara": None, **load_previous()}
+    code = 0
+    if not status_only:
+        run = subprocess.run([NOBARA, "check-updates"], capture_output=True, text=True, timeout=900)
+        if run.returncode == 0:
+            data.update(checked=now(), packages=packages(run.stdout), error=None)
+        else:
+            lines = [l for l in (run.stdout + run.stderr).splitlines() if l.strip()]
+            data["error"] = (lines[-1] if lines else f"nobara-sync exited with {run.returncode}")[:300]
+            data["error_at"] = now()
+            code = 1
+    status = subprocess.run([NOBARA, "update-status", "--json"], capture_output=True, text=True, timeout=60)
+    try:
+        data["nobara"] = nobara_state(status.stdout)
+        data["status_read"] = now()
+    except ValueError:
+        data["nobara"] = None
+        code = 1
+    save(data)
+    nobara = data["nobara"] or {}
+    if nobara.get("status") == "failed" and STALE in nobara.get("message", ""):
+        subprocess.run(["systemctl", "--no-block", "start", "featheryone-update-revalidate.service"],
+                       capture_output=True, timeout=30)
+    print(f"{len(data['packages'])} package(s) with updates; updater: "
+          f"{(data['nobara'] or {}).get('status', 'unknown')}" + (f"; error: {data['error']}" if data["error"] else ""))
+    return code
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

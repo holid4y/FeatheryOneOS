@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+case "${1:-}" in
+    windows)
+        id="$(efibootmgr | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\)\*\{0,1\} Windows Boot Manager.*/\1/p' | head -1)"
+        if [[ -z "$id" ]]; then
+            echo "no 'Windows Boot Manager' entry in UEFI" >&2
+            exit 1
+        fi
+        efibootmgr -q --bootnext "$id"
+        echo "BootNext = $id (Windows), next boot only"
+        ;;
+    clear)
+        efibootmgr -q --delete-bootnext 2>/dev/null || true
+        echo "BootNext cleared"
+        ;;
+    *)
+        echo "usage: featheryone-bootnext windows|clear" >&2
+        exit 2
+        ;;
+esac

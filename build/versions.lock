@@ -1,0 +1,419 @@
+{
+  "schema": 1,
+  "updated": "2026-11-19",
+  "about": "Lock for the local FeatheryOne build. Order = build order. Edit together with patches/; use build.py verify.",
+  "components": [
+    {
+      "name": "hyprwayland-scanner",
+      "source": "git",
+      "dir": "hyprwayland-scanner",
+      "url": "https://github.com/hyprwm/hyprwayland-scanner.git",
+      "ref": "v0.4.6",
+      "commit": "b8632713a6beaf28b56f2a7b0ab2fb7088dbb404",
+      "build": "cmake",
+      "args": [
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_INSTALL_PREFIX=/usr/local",
+        "-DCMAKE_INSTALL_LIBDIR=lib64"
+      ],
+      "patches": [],
+      "submodules": false,
+      "check": {
+        "pkgconfig": "hyprwayland-scanner",
+        "version": "0.4.6"
+      },
+      "status": "installed",
+      "note": "Nobara's 0.4.2 generates zero-size arrays that GCC 16 rejects"
+    },
+    {
+      "name": "hyprutils",
+      "source": "git",
+      "dir": "hyprutils",
+      "url": "https://github.com/hyprwm/hyprutils.git",
+      "ref": "v0.14.3",
+      "commit": "0d13d5a624eb093b600d1b2cbe448fb613c86424",
+      "build": "cmake",
+      "args": [
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_INSTALL_PREFIX=/usr/local",
+        "-DCMAKE_INSTALL_LIBDIR=lib64"
+      ],
+      "patches": [],
+      "submodules": false,
+      "check": {
+        "pkgconfig": "hyprutils",
+        "version": "0.14.3"
+      },
+      "status": "installed"
+    },
+    {
+      "name": "hyprlang",
+      "source": "git",
+      "dir": "hyprlang",
+      "url": "https://github.com/hyprwm/hyprlang.git",
+      "ref": "v0.6.8-8-g9508458",
+      "commit": "9508458be316a0d70d37ebed1ab725ccd10411ff",
+      "build": "cmake",
+      "args": [
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_INSTALL_PREFIX=/usr/local",
+        "-DCMAKE_INSTALL_LIBDIR=lib64"
+      ],
+      "patches": [],
+      "submodules": false,
+      "check": {
+        "pkgconfig": "hyprlang",
+        "version": "0.6.8"
+      },
+      "status": "installed"
+    },
+    {
+      "name": "hyprcursor",
+      "source": "git",
+      "dir": "hyprcursor",
+      "url": "https://github.com/hyprwm/hyprcursor.git",
+      "ref": "v0.1.13-5-ge4ed7c0",
+      "commit": "e4ed7c08123df5af460a0a70961380cbfb872f76",
+      "build": "cmake",
+      "args": [
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_INSTALL_PREFIX=/usr/local",
+        "-DCMAKE_INSTALL_LIBDIR=lib64"
+      ],
+      "patches": [],
+      "submodules": false,
+      "check": {
+        "pkgconfig": "hyprcursor",
+        "version": "0.1.13"
+      },
+      "status": "installed"
+    },
+    {
+      "name": "hyprgraphics",
+      "source": "git",
+      "dir": "hyprgraphics",
+      "url": "https://github.com/hyprwm/hyprgraphics.git",
+      "ref": "v0.5.1-12-g7c895c4",
+      "commit": "7c895c44e3ca6d28ed68ddd80ec02b02b925e7fc",
+      "build": "cmake",
+      "args": [
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_INSTALL_PREFIX=/usr/local",
+        "-DCMAKE_INSTALL_LIBDIR=lib64"
+      ],
+      "patches": [],
+      "submodules": false,
+      "check": {
+        "pkgconfig": "hyprgraphics",
+        "version": "0.5.1"
+      },
+      "status": "installed"
+    },
+    {
+      "name": "hyprland-protocols",
+      "source": "git",
+      "dir": "hyprland-protocols",
+      "url": "https://github.com/hyprwm/hyprland-protocols.git",
+      "ref": "v0.8.0",
+      "commit": "044a434ec371f985655389bcef09286b1af3d77c",
+      "build": "cmake",
+      "args": [
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_INSTALL_PREFIX=/usr/local",
+        "-DCMAKE_INSTALL_LIBDIR=lib64"
+      ],
+      "patches": [],
+      "submodules": false,
+      "check": {
+        "pkgconfig": "hyprland-protocols",
+        "version": "0.8.0"
+      },
+      "status": "installed"
+    },
+    {
+      "name": "hyprwire",
+      "source": "git",
+      "dir": "hyprwire",
+      "url": "https://github.com/hyprwm/hyprwire.git",
+      "ref": "v0.3.1-7-g4ce7cd6",
+      "commit": "4ce7cd6b6128c1ac41caf23c58a30a26b327f9dd",
+      "build": "cmake",
+      "args": [
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_INSTALL_PREFIX=/usr/local",
+        "-DCMAKE_INSTALL_LIBDIR=lib64"
+      ],
+      "patches": [],
+      "submodules": false,
+      "check": {
+        "pkgconfig": "hyprwire",
+        "version": "0.3.1"
+      },
+      "status": "installed"
+    },
+    {
+      "name": "lua",
+      "source": "tarball",
+      "file": "lua-5.5.1.tar.gz",
+      "url": "https://www.lua.org/ftp/lua-5.5.1.tar.gz",
+      "sha256": "1c4b4068d67061f2a2231ad2b5422e77acea1487ea9890f6320af614f4373dce",
+      "tar_dir": "lua-5.5.1",
+      "ref": "5.5.1",
+      "build": "lua-make",
+      "args": [],
+      "patches": [],
+      "check": {
+        "pkgconfig": "lua5.5",
+        "version": "5.5.1"
+      },
+      "status": "installed",
+      "note": "Nobara only has Lua 5.4; Hyprland 0.57 needs >=5.5 <5.6",
+      "pc_file": "prefix=/usr/local\nexec_prefix=${prefix}\nlibdir=${exec_prefix}/lib64\nincludedir=${prefix}/include\n\nName: Lua\nDescription: An Extensible Extension Language\nVersion: 5.5.1\nRequires:\nLibs: -L${libdir} -llua -lm -ldl\nCflags: -I${includedir}\n"
+    },
+    {
+      "name": "aquamarine",
+      "source": "git",
+      "dir": "aquamarine",
+      "url": "https://github.com/hyprwm/aquamarine.git",
+      "ref": "v0.16.0",
+      "commit": "b77d67648336223a6c8fb88844ae316e7b72b574",
+      "build": "cmake",
+      "args": [
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_INSTALL_PREFIX=/usr/local",
+        "-DCMAKE_INSTALL_LIBDIR=lib64"
+      ],
+      "patches": [],
+      "submodules": false,
+      "check": {
+        "pkgconfig": "aquamarine",
+        "version": "0.16.0"
+      },
+      "status": "installed"
+    },
+    {
+      "name": "hyprtoolkit",
+      "source": "git",
+      "dir": "hyprtoolkit",
+      "url": "https://github.com/hyprwm/hyprtoolkit.git",
+      "ref": "v0.6.0",
+      "commit": "f8cbaf42e1f7fdc9c7565d7be3e935f6d56c7a39",
+      "build": "cmake",
+      "args": [
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_INSTALL_PREFIX=/usr/local",
+        "-DCMAKE_INSTALL_LIBDIR=lib64"
+      ],
+      "patches": [],
+      "submodules": false,
+      "check": {
+        "pkgconfig": "hyprtoolkit",
+        "version": "0.6.0"
+      },
+      "status": "installed",
+      "note": "used by the xdph 1.5 picker"
+    },
+    {
+      "name": "Hyprland",
+      "source": "git",
+      "dir": "Hyprland",
+      "url": "https://github.com/hyprwm/Hyprland.git",
+      "ref": "v0.57.2",
+      "commit": "11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947",
+      "build": "cmake",
+      "args": [
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_INSTALL_PREFIX=/usr/local",
+        "-DCMAKE_INSTALL_LIBDIR=lib64",
+        "-DNO_SYSTEMD=OFF"
+      ],
+      "patches": [
+        "hyprland-screenshare-ds-stale.patch"
+      ],
+      "submodules": true,
+      "check": {
+        "command": [
+          "Hyprland",
+          "--version"
+        ],
+        "expect": "11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947"
+      },
+      "status": "installed"
+    },
+    {
+      "name": "hypridle",
+      "source": "git",
+      "dir": "hypridle",
+      "url": "https://github.com/hyprwm/hypridle.git",
+      "ref": "v0.1.8-1-gaa958ed",
+      "commit": "aa958ed7ad4863860b93ecd7189419e193bfae2c",
+      "build": "cmake",
+      "args": [
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_INSTALL_PREFIX=/usr/local",
+        "-DCMAKE_INSTALL_LIBDIR=lib64"
+      ],
+      "patches": [],
+      "submodules": false,
+      "check": {
+        "command": [
+          "hypridle",
+          "--version"
+        ],
+        "expect": "v0.1.8"
+      },
+      "status": "installed"
+    },
+    {
+      "name": "xdg-desktop-portal-hyprland",
+      "source": "git",
+      "dir": "xdg-desktop-portal-hyprland",
+      "url": "https://github.com/hyprwm/xdg-desktop-portal-hyprland.git",
+      "ref": "v1.5.0",
+      "commit": "d1467fea8d1895cb7835829c2fbb271a0d37760a",
+      "build": "cmake",
+      "args": [
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_INSTALL_PREFIX=/usr/local",
+        "-DCMAKE_INSTALL_LIBDIR=lib64"
+      ],
+      "patches": [
+        "xdph-reset-dmabuf-retries-on-resize.patch"
+      ],
+      "submodules": true,
+      "check": {
+        "command": [
+          "/usr/local/libexec/xdg-desktop-portal-hyprland",
+          "--version"
+        ],
+        "expect": "v1.5.0"
+      },
+      "status": "installed"
+    },
+    {
+      "name": "quickshell",
+      "source": "git",
+      "dir": "quickshell",
+      "url": "https://github.com/quickshell-mirror/quickshell.git",
+      "ref": "v0.3.1",
+      "commit": "1a4716cde794a59928d9d9fc15f2afc7a95de360",
+      "build": "cmake",
+      "args": [
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_INSTALL_PREFIX=/usr/local",
+        "-DCMAKE_INSTALL_LIBDIR=lib64",
+        "-DDISTRIBUTOR=local-build",
+        "-DCRASH_HANDLER=OFF"
+      ],
+      "patches": [],
+      "submodules": false,
+      "check": {
+        "command": [
+          "qs",
+          "--version"
+        ],
+        "expect": "1a4716cde794a59928d9d9fc15f2afc7a95de360"
+      },
+      "status": "installed",
+      "note": "flags RECONSTRUCTED (the build dir from 2026-09-09 is gone): ldd shows jemalloc/pipewire/pam/polkit and no crash handler; the rest is default. Confirm on the next build."
+    },
+    {
+      "name": "libcava",
+      "source": "git",
+      "dir": "libcava",
+      "url": "https://github.com/LukashonakV/cava.git",
+      "ref": "1.0.0",
+      "commit": "f03278ef9e5e7948fb206453d2f02758f8db216c",
+      "build": "meson",
+      "args": [
+        "-Dbuildtype=release",
+        "-Dprefix=/usr/local",
+        "-Dlibdir=lib64"
+      ],
+      "patches": [],
+      "submodules": false,
+      "check": {
+        "pkgconfig": "libcava",
+        "version": "1.0.0"
+      },
+      "status": "installed",
+      "note": "installed by meson (buildm/meson-logs), not by the autotools of build-caelestia-deps.sh"
+    },
+    {
+      "name": "m3shapes",
+      "source": "git",
+      "dir": "m3shapes",
+      "url": "https://github.com/soramanew/m3shapes.git",
+      "ref": "32ad9ce328",
+      "commit": "32ad9ce328bb77ed349b40a3be10ee9ea610b8ab",
+      "build": "cmake",
+      "args": [
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_INSTALL_PREFIX=/",
+        "-DINSTALL_QMLDIR=usr/lib64/qt6/qml"
+      ],
+      "patches": [],
+      "submodules": false,
+      "check": {
+        "path": "/usr/lib64/qt6/qml/M3Shapes/libm3shapesplugin.so"
+      },
+      "status": "installed",
+      "note": "flags RECONSTRUCTED: the old build dir (prefix /usr + INSTALL_QMLDIR=usr/lib/qt6/qml) would install to /usr/usr; the module in use is at /usr/lib64/qt6/qml"
+    },
+    {
+      "name": "hyprland-guiutils",
+      "source": "git",
+      "dir": "hyprland-guiutils",
+      "url": "https://github.com/hyprwm/hyprland-guiutils.git",
+      "ref": "v0.2.2-1-g4c30cf3",
+      "commit": "4c30cf3097ea963c0e250749ee0c59f8b08816d6",
+      "build": "cmake",
+      "args": [
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_INSTALL_PREFIX=/usr/local",
+        "-DCMAKE_INSTALL_LIBDIR=lib64"
+      ],
+      "patches": [],
+      "submodules": false,
+      "check": null,
+      "status": "cloned-only",
+      "note": "cloned but never built/installed"
+    },
+    {
+      "name": "caelestia-shell",
+      "source": "git",
+      "dir": "~/.config/quickshell/caelestia",
+      "url": "https://github.com/caelestia-dots/shell.git",
+      "ref": "v2.5.0-62-gfd630ffe",
+      "commit": "fd630ffedd45eb31817e9a1726a0f567e79f65e2",
+      "build": "cmake",
+      "args": [
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_INSTALL_PREFIX=/",
+        "-DCMAKE_INSTALL_LIBDIR=lib64",
+        "-DENABLE_MODULES=extras;plugin;shell",
+        "-DINSTALL_LIBDIR=usr/lib64/caelestia",
+        "-DINSTALL_QMLDIR=usr/lib64/qt6/qml",
+        "-DINSTALL_QSCONFDIR=etc/xdg/quickshell/caelestia"
+      ],
+      "patches": [
+        "(applied as local changes in the build clone; no patch file is shipped)"
+      ],
+      "status": "managed",
+      "managed_by": "desktop-auto-update"
+    },
+    {
+      "name": "caelestia-cli",
+      "source": "git",
+      "dir": "caelestia-cli",
+      "url": "https://github.com/caelestia-dots/cli.git",
+      "ref": "v1.1.3-54-g9ab901f",
+      "commit": "9ab901f592917454da396ea012c50dd2c3f37003",
+      "build": "pipx",
+      "args": [],
+      "patches": [],
+      "status": "managed",
+      "managed_by": "desktop-auto-update (venv pipx)"
+    }
+  ]
+}

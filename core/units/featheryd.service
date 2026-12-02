@@ -1,0 +1,14 @@
+[Unit]
+Description=FeatheryOne: session core (shadow mode until the switch)
+Documentation=https://github.com/holid4y/FeatheryOneOS/wiki/The-experimental-core
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/libexec/featheryone/featheryd
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

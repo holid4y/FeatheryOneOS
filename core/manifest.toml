@@ -1,0 +1,67 @@
+[[launcher]]
+name = "game-on-main"
+exec_from_args = true
+env = { HYPR_GAME = "1" }
+
+[[launcher]]
+name = "mc-java"
+exec = "/usr/lib/jvm/jre-25/bin/java"
+env = { HYPR_GAME = "1" }
+inhibit_idle = "Minecraft"
+inhibit_reason = "Jogando"
+
+[[launcher]]
+name = "mc-java17"
+exec = "~/.minecraft/runtime/homestead-java17/bin/java"
+env = { HYPR_GAME = "1", XDG_SESSION_TYPE = "x11" }
+unset = ["WAYLAND_DISPLAY"]
+inhibit_idle = "Minecraft"
+inhibit_reason = "Jogando"
+
+[[launcher]]
+name = "winebrowser-open"
+exec = "xdg-open"
+detach = true
+
+[[launcher]]
+name = "go-live"
+exec = "~/.local/opt/golive/current/golive.AppImage"
+args = ["--no-sandbox"]
+env_default = { XDG_CURRENT_DESKTOP = "Hyprland" }
+env_append = { XDG_CURRENT_DESKTOP = "GNOME" }
+if_missing = "Go Live not found"
+no_new_privs = { unit = "app-golive", description = "Go Live" }
+
+[[launcher]]
+name = "spotify-web"
+via = "helium"
+args = ["--user-data-dir={home}/.config/helium-spotify", "--app=https://open.spotify.com"]
+env = { PULSE_PROP_OVERRIDE = "application.name=Spotify" }
+
+[[launcher]]
+name = "steam"
+exec = "/usr/bin/steam"
+start_first = { args_prefix = "steam://", pidfile = "~/.steam/steam.pid", ready = "steamwebhelper", timeout = 120, settle = 3 }
+
+[[launcher]]
+name = "helium"
+exec = "/usr/bin/helium"
+args = [
+  "--enable-features=PulseaudioLoopbackForScreenShare,GetDisplayMediaWindowAudioCapture",
+  "--disable-print-preview",
+  "--password-store=basic",
+  "--load-extension={home}/.config/helium/caelestia-spotify-ext,{home}/.config/helium/golive-open-app",
+]
+
+[[launcher.route]]
+to = "go-live"
+hosts = ["golive.nemtudo.me"]
+keep_if = ["?web", "&web"]
+vars = { room = { chars = "A-Za-z0-9_-", max = 32 } }
+
+[[launcher.route.path]]
+match = "/"
+
+[[launcher.route.path]]
+match = "/watch/{room}"
+args = ["golive://watch/{room}"]

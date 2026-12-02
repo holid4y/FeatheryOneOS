@@ -1,0 +1,10 @@
+[Unit]
+Description=FeatheryOne: manual snapshot requested from phone
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/featheryone-snapshot create manual "requested from phone"
+ExecStartPost=/usr/local/libexec/featheryone/featheryone-snapshot-export
+NoNewPrivileges=yes
+PrivateNetwork=yes
+TimeoutStartSec=600

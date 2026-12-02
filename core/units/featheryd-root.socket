@@ -1,0 +1,13 @@
+[Unit]
+Description=FeatheryOne: root service socket (starts the service on first call)
+
+[Socket]
+ListenStream=/run/featheryone/root.sock
+SocketUser=root
+SocketGroup=@GROUP@
+SocketMode=0660
+DirectoryMode=0755
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

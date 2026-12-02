@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="appearance_title">Appearance</string>
+    <string name="appearance_back">Back</string>
+    <string name="appearance_theme">Desktop theme</string>
+    <string name="appearance_auto">Auto</string>
+    <string name="appearance_light">Light</string>
+    <string name="appearance_dark">Dark</string>
+    <string name="appearance_follow">Palette follows the wallpaper</string>
+    <string name="appearance_follow_detail">When off, colors stay as they are when the wallpaper changes.</string>
+    <string name="appearance_wallpapers">Wallpapers</string>
+    <string name="appearance_all">All</string>
+    <string name="appearance_scenes">Scenes</string>
+    <string name="appearance_videos">Videos</string>
+    <string name="appearance_images">Images</string>
+    <string name="appearance_pages">Pages</string>
+    <string name="appearance_adult">Adult previews</string>
+    <string name="appearance_adult_label">Adult</string>
+    <string name="appearance_hidden_name">Adult content</string>
+    <string name="appearance_current">Current</string>
+    <string name="appearance_retry">Retry</string>
+    <string name="appearance_applying">Applying %1$s. The app colors change with it.</string>
+</resources>

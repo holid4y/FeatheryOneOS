@@ -1,0 +1,12 @@
+[Unit]
+Description=FeatheryOne: redo the system update preparation when it goes stale
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/featheryone/featheryone-update-revalidate @USER@
+Nice=19
+IOSchedulingClass=idle
+CPUSchedulingPolicy=batch
+TimeoutStartSec=3h

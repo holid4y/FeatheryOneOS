@@ -1,0 +1,1083 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import difflib
+import fcntl
+import fnmatch
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import time
+from datetime import datetime
+from pathlib import Path
+
+HELP_DESCRIPTION = "feathery: versioned mirror, backups and settings for FeatheryOne."
+HELP_COMMANDS = """
+  status                     summary: snapshots, backups, mirror, git, auto-update, build
+  capture [--dry-run]        update the mirror and the manifests
+  drift                      what changed on the system since the last capture (= capture --dry-run)
+  backup [--only disco|servidor]   capture + .tar.zst to the destinations (sha256 verified)
+  auto                       run by the timer: does any overdue backup; waits if a game is running
+  restore PATH… [--yes]      put mirror files back on the system (without --yes: shows the diff only)
+  snapshot ARGS…             shortcut to /usr/local/bin/featheryone-snapshot
+  home-backup [--only disco|servidor]   back up home data with restic
+  home-snapshots             list the restic snapshots in both repositories
+  palette preview|apply [key=value …]   colour preview (JSON, nothing applied) / save and apply at once
+  settings [get [KEY] | set KEY VALUE [--no-apply] | reset KEY | schema]
+                             FeatheryOne settings (~/.config/featheryone/settings.json)
+"""
+
+HOME = Path.home()
+REPO = Path(os.environ.get("FEATHERYONE_REPO", HOME / ".local/share/featheryone/system"))
+PRIVATE = REPO / "private"
+MIRROR = PRIVATE / "mirror"
+MANIFESTS = PRIVATE / "manifests"
+META = MIRROR / "system.meta.json"
+CONF = HOME / ".config/featheryone"
+STATE = HOME / ".local/state/featheryone"
+
+def _local() -> dict:
+    try:
+        return json.loads((CONF / "local.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+LOCAL = _local()
+HDD = Path(LOCAL.get("disk_mount") or "/no-disk-configured")
+HDD_DIR = HDD / "Backups/FeatheryOne"
+SERVER = LOCAL.get("server") or ""
+SERVER_HOME = LOCAL.get("server_home") or ""
+SERVER_DIR = "backups/featheryone"
+KEEP = 30
+DUE_SECONDS = 23 * 3600
+STALE_SECONDS = 72 * 3600
+MAX_BYTES = 1 << 20
+SNAPSHOT_TOOL = "/usr/local/bin/featheryone-snapshot"
+LOCK = STATE / "backup.lock"
+BUILD_TOOL = REPO / "build" / "build.py"
+
+GLOBAL_EXCLUDES = ("*.bak-*", "*.bak", "*.save", "*.save.*", "*~", "*.tmp", "*/__pycache__/*",
+                   "*.pyc", "*/.git/*", "*.keystore", "*.jks", "*.apk")
+
+SECRET_RULES = [
+    ("private key", re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("GitHub token", re.compile(rb"\b(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})")),
+    ("sk- API key", re.compile(rb"\bsk-(ant-)?[A-Za-z0-9_-]{24,}")),
+    ("Google API key", re.compile(rb"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("Slack token", re.compile(rb"\bxox[abprs]-[A-Za-z0-9-]{10,}")),
+    ("Discord token", re.compile(rb"\b[MNO][A-Za-z\d_-]{23,25}\.[A-Za-z\d_-]{6}\.[A-Za-z\d_-]{27,}")),
+    ("AWS key", re.compile(rb"\bAKIA[0-9A-Z]{16}\b")),
+    ("literal password/token", re.compile(
+        rb"(?i)[\w-]*(password|passwd|senha|secret|api[_-]?key|access[_-]?token|auth[_-]?token)\b[\"']?\s*[:=]\s*[\"'][^\"'\s$({]{8,}[\"']")),
+]
+
+def now_iso() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+def epoch(iso: str | None) -> float:
+    try:
+        return datetime.fromisoformat(iso).timestamp() if iso else 0.0
+    except ValueError:
+        return 0.0
+
+def age(iso: str | None) -> str:
+    if not iso:
+        return "never"
+    s = time.time() - epoch(iso)
+    if s < 3600:
+        return f"{int(s // 60)} min ago"
+    if s < 86400:
+        return f"{s / 3600:.1f} h ago"
+    return f"{s / 86400:.1f} days ago"
+
+def load_json(p: Path, default):
+    try:
+        return json.loads(p.read_text())
+    except (OSError, ValueError):
+        return default
+
+def save_json(p: Path, data) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    tmp.replace(p)
+
+def run(cmd, timeout=60, **kw) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kw)
+
+def under_home(p: str) -> bool:
+    return p == str(HOME) or p.startswith(str(HOME) + "/")
+
+def mirror_path(p: str) -> Path:
+    if under_home(p):
+        return MIRROR / "home" / os.path.relpath(p, HOME)
+    return MIRROR / "system" / p.lstrip("/")
+
+def real_path(m: Path) -> str:
+    rel = m.relative_to(MIRROR)
+    if rel.parts[0] == "home":
+        return str(HOME.joinpath(*rel.parts[1:]))
+    if rel.parts[0] == "system":
+        return "/" + "/".join(rel.parts[1:])
+    raise ValueError(f"{m} does not map to a system path")
+
+def notify(level: str, title: str, body: str) -> None:
+    subprocess.run([str(HOME / ".local/bin/featheryone-notify"), level, title, body, "--app", "FeatheryOne",
+                    "--icon", "featheryone"], capture_output=True, timeout=10)
+
+def parse_list(path: Path):
+    includes, excludes, gitlocal, binary_ok = [], [], [], []
+    if not path.exists():
+        return includes, excludes, gitlocal, binary_ok
+    for raw in path.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("@gitlocal "):
+            _, repo, name = line.split(maxsplit=2)
+            gitlocal.append((os.path.expanduser(repo), name))
+        elif line.startswith("!"):
+            excludes.append(os.path.expanduser(line[1:].strip()))
+        else:
+            if line.endswith(" +binary"):
+                line = line[: -len(" +binary")].strip()
+                binary_ok.append(os.path.expanduser(line))
+            includes.append(os.path.expanduser(line))
+    return includes, excludes, gitlocal, binary_ok
+
+def sudo_ok(*args: str) -> bool:
+    return subprocess.run(["sudo", "-n", *args], capture_output=True).returncode == 0
+
+def expand(includes, excludes, global_excludes=GLOBAL_EXCLUDES) -> list[str]:
+    found: dict[str, None] = {}
+    for pat in includes:
+        if any(c in pat for c in "*?["):
+            matches = glob.glob(pat, recursive=True, include_hidden=True)
+        elif os.path.lexists(pat) or (not under_home(pat) and sudo_ok("test", "-e", pat)):
+            matches = [pat]
+        else:
+            matches = []
+        for m in matches:
+            if os.path.isdir(m) and not os.path.islink(m):
+                continue
+            if any(fnmatch.fnmatch(m, x) for x in excludes) or any(fnmatch.fnmatch(m, x) for x in global_excludes):
+                continue
+            found[m] = None
+    return sorted(found)
+
+def read_bytes(p: str) -> bytes:
+    try:
+        with open(p, "rb") as f:
+            return f.read(MAX_BYTES + 1)
+    except PermissionError:
+        r = subprocess.run(["sudo", "-n", "cat", "--", p], capture_output=True)
+        if r.returncode:
+            raise PermissionError(f"no access to {p} (not even with sudo -n)")
+        return r.stdout[:MAX_BYTES + 1]
+
+def stat_meta(p: str) -> dict:
+    try:
+        st = os.lstat(p)
+        import grp, pwd
+        return {"mode": oct(st.st_mode & 0o7777), "owner": pwd.getpwuid(st.st_uid).pw_name,
+                "group": grp.getgrgid(st.st_gid).gr_name}
+    except PermissionError:
+        r = run(["sudo", "-n", "stat", "-c", "%a %U %G", "--", p])
+        mode, owner, group = r.stdout.split()
+        return {"mode": oct(int(mode, 8)), "owner": owner, "group": group}
+
+def allowed_paths() -> set[str]:
+    f = CONF / "secret-allow"
+    if not f.exists():
+        return set()
+    return {os.path.expanduser(l.strip()) for l in f.read_text().splitlines() if l.strip() and not l.startswith("#")}
+
+def secret_hit(data: bytes, rules) -> str | None:
+    for name, rx in rules:
+        m = rx.search(data)
+        if m:
+            line = data.count(b"\n", 0, m.start()) + 1
+            return f"{name} (line {line})"
+    return None
+
+def export_gitlocal(repo: str, name: str, wanted: set, report: dict, dry: bool, rules) -> None:
+    out = MIRROR / "patches" / name
+    if not Path(repo, ".git").exists():
+        report["errors"].append(f"@gitlocal {repo}: not a git repository")
+        return
+    head = run(["git", "-C", repo, "rev-parse", "HEAD"]).stdout.strip()
+    remote = run(["git", "-C", repo, "remote", "get-url", "origin"]).stdout.strip()
+    desc = run(["git", "-C", repo, "log", "-1", "--format=%cs %s"]).stdout.strip()
+    diff = run(["git", "-C", repo, "diff", "--binary", "HEAD"], timeout=120).stdout
+    untracked = run(["git", "-C", repo, "ls-files", "--others", "--exclude-standard"]).stdout.split("\n")
+    files = {out / "BASE.txt": f"remote: {remote}\ncommit: {head}\nupstream: {desc}\n".encode(),
+             out / "local.diff": diff.encode()}
+    for rel in filter(None, untracked):
+        data = read_bytes(os.path.join(repo, rel))
+        if len(data) > MAX_BYTES or b"\0" in data[:8192] or secret_hit(data, rules):
+            report["skipped"].append(f"{repo}/{rel}: skipped (binary, large or possible secret)")
+            continue
+        files[out / "untracked" / rel] = data
+    for dest, data in files.items():
+        wanted.add(dest)
+        if not dest.exists() or dest.read_bytes() != data:
+            report["written"].append(str(dest.relative_to(REPO)))
+            if not dry:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(data)
+
+def capture(dry: bool = False, quiet: bool = False) -> dict:
+    includes, excludes, gitlocal, binary_ok = parse_list(CONF / "capture.list")
+    rules = SECRET_RULES
+    allow = allowed_paths()
+    report = {"written": [], "unchanged": 0, "skipped": [], "removed": [], "errors": []}
+    wanted: set[Path] = set()
+    meta = {}
+    for p in expand(includes, excludes):
+        dest = mirror_path(p)
+        try:
+            if os.path.islink(p):
+                target = os.readlink(p)
+                wanted.add(dest)
+                if not dest.is_symlink() or os.readlink(dest) != target:
+                    report["written"].append(str(dest.relative_to(REPO)))
+                    if not dry:
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        if dest.exists() or dest.is_symlink():
+                            dest.unlink()
+                        dest.symlink_to(target)
+                else:
+                    report["unchanged"] += 1
+                continue
+            data = read_bytes(p)
+            if len(data) > MAX_BYTES:
+                report["skipped"].append(f"{p}: larger than 1 MiB")
+                continue
+            if b"\0" in data[:8192] and not any(fnmatch.fnmatch(p, x) for x in binary_ok):
+                report["skipped"].append(f"{p}: binary")
+                continue
+            hit = None if p in allow else secret_hit(data, rules)
+            if hit:
+                report["skipped"].append(f"{p}: POSSIBLE SECRET: {hit} (review; allow in ~/.config/featheryone/secret-allow)")
+                continue
+            info = stat_meta(p)
+            if not under_home(p):
+                meta[p] = info
+            executable = int(info["mode"], 8) & 0o111 != 0
+            wanted.add(dest)
+            same = dest.is_file() and not dest.is_symlink() and dest.read_bytes() == data
+            if same and bool(dest.stat().st_mode & 0o111) == executable:
+                report["unchanged"] += 1
+                continue
+            report["written"].append(str(dest.relative_to(REPO)))
+            if not dry:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if dest.is_symlink():
+                    dest.unlink()
+                dest.write_bytes(data)
+                dest.chmod(0o755 if executable else 0o644)
+        except Exception as e:
+            report["errors"].append(f"{p}: {e}")
+    for repo, name in gitlocal:
+        try:
+            export_gitlocal(repo, name, wanted, report, dry, rules)
+        except Exception as e:
+            report["errors"].append(f"@gitlocal {repo}: {e}")
+    wanted.add(META)
+    meta_text = json.dumps(meta, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    if not META.exists() or META.read_text() != meta_text:
+        report["written"].append(str(META.relative_to(REPO)))
+        if not dry:
+            META.parent.mkdir(parents=True, exist_ok=True)
+            META.write_text(meta_text)
+    if report["errors"]:
+        report["skipped"].append("mirror pruning deferred: read errors")
+    elif MIRROR.exists():
+        for f in sorted(MIRROR.rglob("*"), reverse=True):
+            if (f.is_file() or f.is_symlink()) and f not in wanted:
+                report["removed"].append(str(f.relative_to(REPO)))
+                if not dry:
+                    f.unlink()
+            elif f.is_dir() and not dry and not any(f.iterdir()):
+                f.rmdir()
+    if not dry:
+        manifests(report)
+        save_json(STATE / "capture.json", {"time": now_iso(), "written": len(report["written"]),
+                                           "removed": len(report["removed"]), "skipped": report["skipped"],
+                                           "errors": report["errors"]})
+    if not quiet:
+        print_report(report, dry)
+    return report
+
+def print_report(r: dict, dry: bool) -> None:
+    verb = "would update" if dry else "updated"
+    print(f"mirror: {len(r['written'])} {verb}, {r['unchanged']} unchanged, "
+          f"{len(r['removed'])} {'would remove' if dry else 'removed'}, {len(r['skipped'])} skipped, {len(r['errors'])} error(s)")
+    for k, label in (("written", "+"), ("removed", "-")):
+        for x in r[k][:80]:
+            print(f"  {label} {x}")
+    for x in r["skipped"]:
+        print(f"  ! {x}")
+    for x in r["errors"]:
+        print(f"  ERROR {x}")
+
+def _sh(cmd: str, timeout=90) -> str:
+    r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout)
+    return r.stdout if r.returncode == 0 or r.stdout else f"# error ({r.returncode}): {r.stderr.strip()[:300]}\n"
+
+MANIFEST_SPECS = {
+    "packages-userinstalled.txt": ("dnf5 repoquery --userinstalled -C --queryformat '%{name}\\n' 2>/dev/null | sort -u", True),
+    "packages-all.txt": ("rpm -qa --qf '%{NAME}\\n' | sort -u", True),
+    "key-versions.txt": ("uname -r; rpm -qa 'kernel-eac' 'mesa-dri-drivers*' 'mesa-vulkan-drivers*' 'pipewire' 'wireplumber' "
+                         "'plasma-workspace' 'timeshift' 'nobara-updater' | sort; Hyprland --version 2>/dev/null | head -1; "
+                         "qs --version 2>/dev/null | head -1; /opt/waywallen/waywallen.AppImage --version 2>/dev/null | head -1; "
+                         "mokutil --sb-state 2>/dev/null", False),
+    "repos.txt": ("dnf5 repolist --enabled 2>/dev/null; echo; echo '# .repo files'; ls -1 /etc/yum.repos.d/", False),
+    "flatpak.txt": ("flatpak list --app --columns=application,origin,branch; echo; echo '# remotes'; flatpak remotes --columns=name,url", False),
+    "pipx.txt": ("pipx list --short 2>/dev/null", True),
+    "uv-tools.txt": ("uv tool list 2>/dev/null", False),
+    "npm-global.txt": ("npm ls -g --depth=0 2>/dev/null | tail -n +2", False),
+    "services-system.txt": ("systemctl list-unit-files --state=enabled,masked --no-legend --no-pager | awk '{print $1, $2}'", True),
+    "services-user.txt": ("systemctl --user list-unit-files --state=enabled,masked --no-legend --no-pager | awk '{print $1, $2}'", True),
+    "opt.txt": ("echo '# /opt'; ls -1 /opt; echo; echo '# ~/.local/opt'; ls -1 ~/.local/opt", False),
+    "steam-compat-tools.txt": ("ls -1 ~/.local/share/Steam/compatibilitytools.d 2>/dev/null; ls -1 ~/.steam/root/compatibilitytools.d 2>/dev/null", True),
+    "steam-compat-mapping.txt": ("python3 - <<'PY'\nimport re,os\nf=os.path.expanduser('~/.local/share/Steam/config/config.vdf')\n"
+                                 "s=open(f,encoding='utf-8',errors='replace').read(); i=s.find('\"CompatToolMapping\"')\n"
+                                 "if i<0: raise SystemExit\nj=s.index('{',i); d=0\nfor k in range(j,len(s)):\n"
+                                 "    d+= (s[k]=='{') - (s[k]=='}')\n    if d==0: break\nblk=s[j:k]\n"
+                                 "for app,body in re.findall(r'\"(\\d+)\"\\s*\\{([^{}]*)\\}',blk):\n"
+                                 "    m=re.search(r'\"name\"\\s*\"([^\"]*)\"',body)\n    if m and m.group(1): print(app, m.group(1))\nPY", True),
+    "hardware.txt": ("lscpu | grep -E '^(Model name|CPU\\(s\\)):'; free -h | awk '/^Mem:/{print \"RAM total:\", $2}'; lspci -nn | grep -Ei 'vga|display|audio|usb controller|ethernet|network'; "
+                     "lsblk -o NAME,SIZE,FSTYPE,LABEL,UUID,MOUNTPOINTS | grep -v loop", False),
+}
+
+def manifests(report: dict) -> None:
+    MANIFESTS.mkdir(parents=True, exist_ok=True)
+    for name, (cmd, sort) in MANIFEST_SPECS.items():
+        try:
+            out = _sh(cmd)
+        except subprocess.TimeoutExpired:
+            out = "# error: timed out\n"
+        if sort and not out.startswith("# error"):
+            out = "\n".join(sorted(set(filter(None, out.splitlines())))) + "\n"
+        f = MANIFESTS / name
+        if not f.exists() or f.read_text() != out:
+            f.write_text(out)
+            report["written"].append(f"manifests/{name}")
+
+def make_archive(out: Path) -> int:
+    inc, exc, _, _ = parse_list(CONF / "backup-private.list")
+    private = expand(inc, exc, global_excludes=("*/__pycache__/*", "*.pyc", "*/.git/*"))
+    count = 0
+    with tarfile.open(out, "w:zst") as t:
+        t.add(REPO, arcname="FeatheryOne")
+        count += 1
+        for p in private:
+            if not under_home(p):
+                continue
+            t.add(p, arcname="private/" + os.path.relpath(p, HOME), recursive=False)
+            count += 1
+    with tarfile.open(out, "r:zst") as t:
+        members = len(t.getmembers())
+    return members
+
+def sha256(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def ssh(script: str, timeout=60) -> subprocess.CompletedProcess:
+    return run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", SERVER, "bash", "-s"],
+               timeout=timeout, input=script)
+
+def server_offline() -> str | None:
+    host = SERVER.rpartition("@")[2].split(".")[0].lower()
+    if not host:
+        return None
+    r = run(["tailscale", "status", "--json"], timeout=10)
+    try:
+        peers = json.loads(r.stdout).get("Peer") or {}
+    except ValueError:
+        return None
+    for peer in peers.values():
+        if (peer.get("HostName") or "").lower() == host or (peer.get("DNSName") or "").split(".")[0].lower() == host:
+            if peer.get("Online"):
+                return None
+            seen = (peer.get("LastSeen") or "")[:16].replace("T", " ")
+            return f"server off the tailnet (last seen {seen} UTC); didn't try" if seen else "server off the tailnet; didn't try"
+    return None
+
+def optional_destinations() -> set[str]:
+    return {"servidor"} if settings_value(settings_load(), "backup.serverOptional") else set()
+
+def send_hdd(archive: Path, digest: Path) -> str | None:
+    if not os.path.ismount(HDD):
+        return "disk not mounted"
+    HDD_DIR.mkdir(parents=True, exist_ok=True)
+    for f in (archive, digest):
+        shutil.copyfile(f, HDD_DIR / f.name)
+    if sha256(HDD_DIR / archive.name) != digest.read_text().split()[0]:
+        return "sha256 mismatch on the disk copy"
+    old = sorted(HDD_DIR.glob("featheryone-*.tar.zst"))[:-KEEP]
+    for f in old:
+        f.unlink(missing_ok=True)
+        Path(str(f) + ".sha256").unlink(missing_ok=True)
+    return None
+
+def send_server(archive: Path, digest: Path) -> str | None:
+    if offline := server_offline():
+        return offline
+    r = ssh(f"mkdir -p -m700 {SERVER_DIR}")
+    if r.returncode:
+        return f"server unreachable: {(r.stderr or r.stdout).strip()[:200]}"
+    r = run(["rsync", "-tp", "--chmod=F600", "-e", "ssh -o BatchMode=yes -o ConnectTimeout=10",
+             str(digest), str(archive), f"{SERVER}:{SERVER_DIR}/"], timeout=600)
+    if r.returncode:
+        return f"rsync failed: {r.stderr.strip()[:200]}"
+    r = ssh(f"cd {SERVER_DIR} && sha256sum -c --quiet {digest.name}")
+    if r.returncode:
+        return "sha256 mismatch on the server copy"
+    ssh(f"cd {SERVER_DIR} && find . -maxdepth 1 -name 'featheryone-*.tar.zst' -printf '%f\\n' | sort | "
+        f"head -n -{KEEP} | while read -r f; do rm -f -- \"$f\" \"$f.sha256\"; done")
+    return None
+
+SENDERS = {"disco": send_hdd, "servidor": send_server}
+DEST_LABELS = {"disco": "disk", "servidor": "server"}
+
+def backup(only: list[str] | None = None, do_capture: bool = True) -> int:
+    if do_capture:
+        capture(quiet=True)
+    dests = only or list(SENDERS)
+    st = load_json(STATE / "backup.json", {"destinations": {}})
+    staging = STATE / "staging"
+    staging.mkdir(parents=True, exist_ok=True)
+    name = f"featheryone-{socket.gethostname()}-{datetime.now():%Y%m%d-%H%M%S}.tar.zst"
+    archive = staging / name
+    members = make_archive(archive)
+    digest = staging / (name + ".sha256")
+    digest.write_text(f"{sha256(archive)}  {name}\n")
+    print(f"archive: {name} ({archive.stat().st_size / 1024:.0f} KiB, {members} entries)")
+    worst = 0
+    for d in dests:
+        try:
+            err = SENDERS[d](archive, digest)
+        except Exception as e:
+            err = repr(e)
+        entry = st["destinations"].setdefault(d, {})
+        entry["last_attempt"] = now_iso()
+        entry["error"] = err
+        if err is None:
+            entry["last_ok"] = now_iso()
+            entry["archive"] = name
+            print(f"  {DEST_LABELS[d]}: ok (sha256 verified)")
+        else:
+            worst = 1
+            print(f"  {DEST_LABELS[d]}: FAILED: {err}")
+    st.update(last_archive=name, size=archive.stat().st_size, sha256=digest.read_text().split()[0])
+    save_json(STATE / "backup.json", st)
+    for f in sorted(staging.glob("featheryone-*"))[:-2]:
+        f.unlink(missing_ok=True)
+    return worst
+
+def take_lock(wait: bool):
+    STATE.mkdir(parents=True, exist_ok=True)
+    f = open(LOCK, "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return f
+    except BlockingIOError:
+        if not wait:
+            f.close()
+            return None
+    print("another FeatheryOne backup is already running; waiting for it to finish…", flush=True)
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+def game_running() -> bool:
+    return subprocess.run(["systemctl", "--user", "is-active", "--quiet", "gsr-replay.service"]).returncode == 0
+
+def auto() -> int:
+    st = load_json(STATE / "backup.json", {"destinations": {}})
+    now = time.time()
+    due = []
+    for d in SENDERS:
+        e = st["destinations"].get(d, {})
+        if now - epoch(e.get("last_ok")) < DUE_SECONDS:
+            continue
+        if d == "disco" and not os.path.ismount(HDD):
+            continue
+        due.append(d)
+    if due and game_running():
+        print("game running: backup postponed to the next hour")
+        return 0
+    if "servidor" in due and (offline := server_offline()):
+        due.remove("servidor")
+        entry = st["destinations"].setdefault("servidor", {})
+        entry.update(last_attempt=now_iso(), error=offline)
+        save_json(STATE / "backup.json", st)
+        print(f"  server: {offline}")
+    if due:
+        backup(only=due)
+    hst = load_json(STATE / "home-backup.json", {"destinations": {}})
+    hdue = [d for d in HOME_REPOS
+            if now - epoch(hst["destinations"].get(d, {}).get("last_ok")) >= DUE_SECONDS
+            and not (d == "disco" and not os.path.ismount(HDD))]
+    if hdue and RESTIC_PW.exists() and not game_running():
+        home_backup(only=hdue)
+    st = load_json(STATE / "backup.json", {"destinations": {}})
+    hst = load_json(STATE / "home-backup.json", {"destinations": {}})
+    optional = optional_destinations()
+    stale = [d for d in SENDERS
+             if d not in optional
+             and now - epoch(st["destinations"].get(d, {}).get("last_ok")) > STALE_SECONDS
+             and now - epoch(st.get("first_run") or now_iso()) > STALE_SECONDS]
+    stale += [f"home-{d}" for d in HOME_REPOS
+              if d not in optional and hst["destinations"].get(d, {}).get("last_ok")
+              and now - epoch(hst["destinations"][d]["last_ok"]) > STALE_SECONDS]
+    st.setdefault("first_run", now_iso())
+    if stale and now - epoch(st.get("notified")) > 86400:
+        notify("warning", "FeatheryOne backup overdue",
+               "No good backup for more than 3 days on: " + ", ".join(stale) + ". Run `feathery status`.")
+        st["notified"] = now_iso()
+    save_json(STATE / "backup.json", st)
+    return 0
+
+RESTIC_PW = CONF / "restic-password"
+HOME_LISTS = CONF / "home-backup"
+HOME_REPOS = {
+    "disco": {"repo": str(HDD / "Backups/restic-home"), "files": "include.txt"},
+    "servidor": {"repo": f"sftp:{SERVER}:{SERVER_HOME}/backups/restic-home", "files": "essential.txt"},
+}
+KEEP_ARGS = ["--keep-daily", "7", "--keep-weekly", "4", "--keep-monthly", "12"]
+
+def restic(repo: str, *args: str, timeout: int = 6 * 3600) -> subprocess.CompletedProcess:
+    extra = ["-o", f"sftp.command=ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 {SERVER} -s sftp"] \
+        if repo.startswith("sftp:") and SERVER else []
+    return subprocess.run(["restic", "-r", repo, "--password-file", str(RESTIC_PW), *extra, *args],
+                          capture_output=True, text=True, timeout=timeout)
+
+def human(n) -> str:
+    n = float(n or 0)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return f"{n:.1f} {unit}"
+        n /= 1024
+
+def home_backup(only: list[str] | None = None) -> int:
+    st = load_json(STATE / "home-backup.json", {"destinations": {}})
+    worst = 0
+    for d in only or list(HOME_REPOS):
+        cfg, e = HOME_REPOS[d], st["destinations"].setdefault(d, {})
+        e["last_attempt"] = now_iso()
+        if d == "disco" and not os.path.ismount(HDD):
+            e["error"] = "disk not mounted"
+            print(f"  home {DEST_LABELS[d]}: postponed, disk not mounted")
+            worst = 1
+            save_json(STATE / "home-backup.json", st)
+            continue
+        if d == "servidor" and (offline := server_offline()):
+            e["error"] = offline
+            print(f"  home {DEST_LABELS[d]}: {offline}")
+            worst = 1
+            save_json(STATE / "home-backup.json", st)
+            continue
+        if not (HOME_LISTS / cfg["files"]).is_file():
+            e["error"] = f"no {HOME_LISTS / cfg['files']}; see the wiki"
+            print(f"  home {DEST_LABELS[d]}: {e['error']}")
+            worst = 1
+            save_json(STATE / "home-backup.json", st)
+            continue
+        restic(cfg["repo"], "unlock", timeout=300)
+        r = restic(cfg["repo"], "backup", "--json", "--files-from", str(HOME_LISTS / cfg["files"]),
+                   "--exclude-file", str(HOME_LISTS / "exclude.txt"), "--exclude-caches",
+                   "--tag", "featheryone", "--host", socket.gethostname())
+        summary = None
+        for line in r.stdout.splitlines():
+            if '"message_type":"summary"' in line.replace(" ", ""):
+                try:
+                    summary = json.loads(line)
+                except ValueError:
+                    pass
+        if r.returncode in (0, 3) and summary:
+            e.update(last_ok=now_iso(), snapshot=summary.get("snapshot_id"),
+                     added=summary.get("data_added"), processed=summary.get("total_bytes_processed"),
+                     error=None if r.returncode == 0 else "some files could not be read")
+            print(f"  home {DEST_LABELS[d]}: ok, snapshot {str(summary.get('snapshot_id'))[:8]}, "
+                  f"{human(summary.get('data_added'))} new of {human(summary.get('total_bytes_processed'))}")
+            now = time.time()
+            if now - epoch(e.get("last_forget")) > 6 * 86400:
+                f = restic(cfg["repo"], "forget", "--tag", "featheryone", "--prune", *KEEP_ARGS)
+                e["last_forget"] = now_iso() if f.returncode == 0 else e.get("last_forget")
+                if f.returncode:
+                    e["error"] = f"forget/prune failed: {f.stderr.strip()[-200:]}"
+            if now - epoch(e.get("last_check")) > 28 * 86400:
+                c = restic(cfg["repo"], "check", "--read-data-subset=5%")
+                e["last_check_result"] = "ok" if c.returncode == 0 else f"ERROR: {(c.stdout + c.stderr).strip()[-300:]}"
+                e["last_check"] = now_iso()
+                if c.returncode:
+                    worst = 1
+        else:
+            e["error"] = (r.stderr or r.stdout).strip()[-300:] or f"restic exited with code {r.returncode}"
+            print(f"  home {DEST_LABELS[d]}: FAILED: {e['error']}")
+            worst = 1
+        save_json(STATE / "home-backup.json", st)
+    return worst
+
+def home_snapshots() -> int:
+    for d, cfg in HOME_REPOS.items():
+        if d == "disco" and not os.path.ismount(HDD):
+            print(f"== {DEST_LABELS[d]}: HDD not mounted")
+            continue
+        r = restic(cfg["repo"], "snapshots", "--compact", timeout=300)
+        print(f"== {DEST_LABELS[d]} ({cfg['repo']})")
+        print((r.stdout or r.stderr).strip())
+    return 0
+
+def restore(paths: list[str], yes: bool) -> int:
+    meta = load_json(META, {})
+    targets = []
+    for p in paths:
+        p = os.path.abspath(os.path.expanduser(p))
+        m = Path(p) if p.startswith(str(MIRROR) + "/") else mirror_path(p)
+        if m.is_dir():
+            targets += [f for f in sorted(m.rglob("*")) if f.is_file() or f.is_symlink()]
+        elif m.exists() or m.is_symlink():
+            targets.append(m)
+        else:
+            print(f"not in the mirror: {p}")
+            return 1
+    backup_dir = STATE / "restore-backups" / datetime.now().strftime("%Y%m%d-%H%M%S")
+    for m in targets:
+        dst = real_path(m)
+        system = not under_home(dst)
+        if m.is_symlink():
+            cur = os.readlink(dst) if os.path.islink(dst) else None
+            if cur == os.readlink(m):
+                continue
+            print(f"~ {dst} -> {os.readlink(m)} (was: {cur})")
+            if yes:
+                cmd = ["ln", "-sfn", os.readlink(m), dst]
+                subprocess.run((["sudo", "-n"] if system else []) + cmd, check=True)
+            continue
+        new = m.read_bytes()
+        old = read_bytes(dst) if os.path.lexists(dst) or (system and sudo_ok("test", "-e", dst)) else None
+        if old == new:
+            continue
+        print(f"{'~' if old is not None else '+'} {dst}")
+        if old is not None:
+            diff = difflib.unified_diff(old.decode(errors="replace").splitlines(), new.decode(errors="replace").splitlines(),
+                                        "system", "mirror", lineterm="", n=1)
+            for line in list(diff)[:40]:
+                print("    " + line)
+        if not yes:
+            continue
+        if old is not None:
+            keep = backup_dir / dst.lstrip("/")
+            keep.parent.mkdir(parents=True, exist_ok=True)
+            keep.write_bytes(old)
+        info = meta.get(dst, {})
+        mode = info.get("mode") or ("0o755" if m.stat().st_mode & 0o111 else "0o644")
+        if system:
+            subprocess.run(["sudo", "-n", "install", "-D", "-m", oct(int(mode, 8))[2:],
+                            "-o", info.get("owner", "root"), "-g", info.get("group", "root"), str(m), dst], check=True)
+        else:
+            Path(dst).parent.mkdir(parents=True, exist_ok=True)
+            Path(dst).write_bytes(new)
+            os.chmod(dst, int(mode, 8))
+    if not yes:
+        print("\n(dry run) to apply: feathery restore", *paths, "--yes")
+    elif backup_dir.exists():
+        print(f"previous versions saved in {backup_dir}")
+    return 0
+
+SETTINGS = CONF / "settings.json"
+VARIANTS = ["auto", "tonalspot", "vibrant", "expressive", "content", "fidelity", "fruitsalad", "rainbow", "neutral", "monochrome"]
+SCHEMA = {
+    "palette.mode": {
+        "type": "enum", "values": ["dynamic", "fixed", "custom"], "default": "dynamic",
+        "help": "dynamic: the palette follows the Waywallen wallpaper. fixed: changing the wallpaper does not change the palette "
+                "(Super+Shift+W still forces it). custom: the palette comes from palette.customSeed.",
+    },
+    "palette.variant": {
+        "type": "enum", "values": VARIANTS, "default": "auto",
+        "help": "auto = content for colourful wallpapers and neutral for near-grey ones (as it always was); "
+                "or a fixed Material You variant.",
+    },
+    "palette.lightDark": {
+        "type": "enum", "values": ["auto", "light", "dark"], "default": "auto",
+        "help": "auto = light or dark by wallpaper brightness; or always light / always dark.",
+    },
+    "palette.multicolor": {
+        "type": "bool", "default": True,
+        "help": "true: secondary and tertiary use the wallpaper's 2nd and 3rd accents (content variant only).",
+    },
+    "palette.customSeed": {
+        "type": "color", "default": "#7c5cff",
+        "help": "accent colour (#rrggbb) used when palette.mode = custom.",
+    },
+    "backup.serverOptional": {
+        "type": "bool", "default": False,
+        "help": "true: the server is a spare destination. Failing there does not raise a warning (not in the phone app either); "
+                "the disk backup stays watched.",
+    },
+}
+
+def parse_value(key: str, raw):
+    spec = SCHEMA[key]
+    if spec["type"] == "bool":
+        if isinstance(raw, bool):
+            return raw
+        m = {"true": True, "on": True, "sim": True, "1": True, "false": False, "off": False, "não": False, "nao": False, "0": False}
+        if str(raw).lower() in m:
+            return m[str(raw).lower()]
+        raise ValueError(f"{key} accepts true/false")
+    if spec["type"] == "color":
+        v = str(raw).strip().lower()
+        if re.fullmatch(r"#?[0-9a-f]{6}", v):
+            return v if v.startswith("#") else "#" + v
+        raise ValueError(f"{key} accepts a #rrggbb colour")
+    if raw not in spec["values"]:
+        raise ValueError(f"{key} accepts: {', '.join(spec['values'])}")
+    return raw
+
+def settings_load(strict: bool = False) -> dict:
+    if not SETTINGS.exists():
+        return {}
+    try:
+        data = json.loads(SETTINGS.read_text())
+    except (OSError, ValueError) as e:
+        if strict:
+            raise SystemExit(f"{SETTINGS} is corrupt ({e}); fix or delete it before writing")
+        print(f"warning: {SETTINGS} unreadable ({e}); using defaults", file=sys.stderr)
+        return {}
+    return data if isinstance(data, dict) else {}
+
+def settings_value(data: dict, key: str):
+    node = data
+    for part in key.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return SCHEMA[key]["default"]
+        node = node[part]
+    return node
+
+def settings_validate(data: dict) -> list[str]:
+    errors = []
+    def walk(node, prefix=""):
+        for k, v in node.items():
+            key = f"{prefix}{k}"
+            if key == "version":
+                continue
+            if isinstance(v, dict):
+                walk(v, key + ".")
+            elif key not in SCHEMA:
+                errors.append(f"unknown key: {key}")
+            else:
+                try:
+                    if parse_value(key, v) != v:
+                        errors.append(f"{key} = {v!r} (not normalized)")
+                except ValueError as e:
+                    errors.append(f"{key} = {v!r} ({e})")
+    walk(data)
+    return errors
+
+def regenerate_palette(reason: str) -> None:
+    r = subprocess.run(["systemd-run", "--user", "--collect", "--no-block", "--quiet",
+                        "--unit", f"featheryone-palette-{int(time.time())}",
+                        str(HOME / ".local/bin/wallpaper-sync")], capture_output=True, text=True)
+    print(f"palette: regenerating ({reason})" if r.returncode == 0 else f"palette: could not regenerate: {r.stderr.strip()}")
+
+def apply_palette(key: str, old, new, data: dict) -> None:
+    mode = settings_value(data, "palette.mode")
+    if key == "palette.mode":
+        if new != "fixed":
+            regenerate_palette(f"mode {new}")
+    elif key == "palette.customSeed":
+        if mode == "custom":
+            regenerate_palette("custom colour")
+    else:
+        regenerate_palette(key.split(".")[1])
+
+def settings_cmd(args: list[str]) -> int:
+    data = settings_load(strict=bool(args) and args[0] in ("set", "reset"))
+    if not args or args[0] == "get":
+        keys = args[1:] or sorted(SCHEMA)
+        for k in keys:
+            if k not in SCHEMA:
+                print(f"unknown key: {k}", file=sys.stderr)
+                return 2
+            v = settings_value(data, k)
+            v = str(v).lower() if isinstance(v, bool) else v
+            print(f"{k} = {v}" if len(keys) > 1 or not args[1:] else v)
+        errs = settings_validate(data)
+        for e in errs:
+            print(f"warning: invalid settings.json: {e}", file=sys.stderr)
+        return 0
+    if args[0] == "schema":
+        for k, spec in SCHEMA.items():
+            kinds = " | ".join(spec["values"]) if spec["type"] == "enum" else {"bool": "true | false", "color": "#rrggbb"}[spec["type"]]
+            default = str(spec["default"]).lower() if isinstance(spec["default"], bool) else spec["default"]
+            print(f"{k}  [{kinds}]  default: {default}\n    {spec['help']}")
+        return 0
+    if args[0] in ("set", "reset"):
+        no_apply = "--no-apply" in args
+        rest = [a for a in args[1:] if a != "--no-apply"]
+        if args[0] == "set" and len(rest) != 2 or args[0] == "reset" and len(rest) != 1:
+            print("usage: feathery settings set KEY VALUE [--no-apply] | reset KEY", file=sys.stderr)
+            return 2
+        key = rest[0]
+        if key not in SCHEMA:
+            print(f"unknown key: {key} (see: feathery settings schema)", file=sys.stderr)
+            return 2
+        try:
+            value = parse_value(key, rest[1]) if args[0] == "set" else SCHEMA[key]["default"]
+        except ValueError as e:
+            print(f"invalid value: {e}", file=sys.stderr)
+            return 2
+        old = settings_value(data, key)
+        node = data
+        parts = key.split(".")
+        for part in parts[:-1]:
+            node = node.setdefault(part, {})
+        if args[0] == "reset":
+            node.pop(parts[-1], None)
+            if not node and len(parts) > 1:
+                data.pop(parts[0], None)
+        else:
+            node[parts[-1]] = value
+        data["version"] = 1
+        errs = settings_validate(data)
+        if errs:
+            print("not saved: " + "; ".join(errs), file=sys.stderr)
+            return 1
+        save_json(SETTINGS, data)
+        print(f"{key}: {old} -> {value}")
+        if not no_apply and old != value and key.startswith("palette."):
+            apply_palette(key, old, value, data)
+        return 0
+    print("usage: feathery settings [get [KEY] | set KEY VALUE [--no-apply] | reset KEY | schema]", file=sys.stderr)
+    return 2
+
+def palette_cmd(args: list[str]) -> int:
+    if args and args[0] == "apply":
+        data = settings_load(strict=True)
+        changes = {}
+        for item in args[1:]:
+            k, sep, v = item.partition("=")
+            key = k if k.startswith("palette.") else "palette." + k
+            if not sep or key not in SCHEMA:
+                print(f"invalid option: {item}", file=sys.stderr)
+                return 2
+            try:
+                changes[key] = parse_value(key, v)
+            except ValueError as e:
+                print(f"invalid value: {e}", file=sys.stderr)
+                return 2
+        old = {k: settings_value(data, k) for k in changes}
+        for key, value in changes.items():
+            node = data
+            parts = key.split(".")
+            for part in parts[:-1]:
+                node = node.setdefault(part, {})
+            node[parts[-1]] = value
+        data["version"] = 1
+        errs = settings_validate(data)
+        if errs:
+            print("not saved: " + "; ".join(errs), file=sys.stderr)
+            return 1
+        changed = [k for k in changes if old[k] != changes[k]]
+        if not changed:
+            print("nothing changed")
+            return 0
+        save_json(SETTINGS, data)
+        for k in changed:
+            print(f"{k}: {old[k]} -> {changes[k]}")
+        mode = settings_value(data, "palette.mode")
+        effective = [k for k in changed
+                     if not (k == "palette.mode" and changes[k] == "fixed")
+                     and not (k == "palette.customSeed" and mode != "custom")]
+        if effective:
+            regenerate_palette("FeatheryOne Settings")
+        return 0
+    if not args or args[0] != "preview":
+        print("usage: feathery palette preview [variant=vibrant] [lightDark=light] [multicolor=false] "
+              "[mode=custom] [customSeed=#3a7bd5]", file=sys.stderr)
+        return 2
+    data = settings_load()
+    override = {k.split(".", 1)[1]: settings_value(data, k) for k in SCHEMA if k.startswith("palette.")}
+    for item in args[1:]:
+        k, sep, v = item.partition("=")
+        key = k if k.startswith("palette.") else "palette." + k
+        if not sep or key not in SCHEMA:
+            print(f"invalid option: {item}", file=sys.stderr)
+            return 2
+        try:
+            override[key.split(".", 1)[1]] = parse_value(key, v)
+        except ValueError as e:
+            print(f"invalid value: {e}", file=sys.stderr)
+            return 2
+    env = dict(os.environ, FEATHERY_PALETTE_OVERRIDE=json.dumps(override))
+    r = subprocess.run([str(HOME / ".local/bin/caelestia-scheme-from-waywallen"), "--preview"],
+                       env=env, capture_output=True, text=True, timeout=90)
+    if r.returncode:
+        print((r.stderr or r.stdout).strip()[-400:], file=sys.stderr)
+        return 1
+    sys.stdout.write(r.stdout)
+    return 0
+
+def status_json(parts: set[str]) -> int:
+    out: dict = {"schema": 1, "time": now_iso(), "warnings": []}
+    if "backup" in parts:
+        st = load_json(STATE / "backup.json", {"destinations": {}})
+        optional = optional_destinations()
+        out["backup"] = {d: {"last_ok": e.get("last_ok"), "last_error": e.get("error"), "optional": d in optional}
+                         for d, e in ((d, st["destinations"].get(d, {})) for d in SENDERS)}
+    if "home_backup" in parts:
+        hst = load_json(STATE / "home-backup.json", {"destinations": {}})
+        optional = optional_destinations()
+        out["home_backup"] = {d: {"last_ok": e.get("last_ok"), "last_error": e.get("error"),
+                                  "covered_bytes": e.get("processed"), "check": e.get("last_check_result"),
+                                  "optional": d in optional}
+                              for d, e in ((d, hst["destinations"].get(d, {})) for d in HOME_REPOS)}
+    if "snapshots" in parts:
+        out["snapshots"] = snapshots_json(out["warnings"])
+    if "auto_update" in parts:
+        pending = load_json(HOME / ".local/state/desktop-auto-update/pending.json", {})
+        out["auto_update"] = {"pending": sorted(pending) if isinstance(pending, dict) else []}
+    if "git" in parts:
+        def dirty(repo: Path) -> int | None:
+            r = run(["git", "-C", str(repo), "status", "--porcelain"], timeout=10)
+            return len(r.stdout.splitlines()) if r.returncode == 0 else None
+        last = run(["git", "-C", str(REPO), "log", "-1", "--format=%cI"], timeout=10)
+        out["git"] = {"public_dirty": dirty(REPO), "public_last": last.stdout.strip() or None}
+    print(json.dumps(out, ensure_ascii=False, sort_keys=True))
+    return 0
+
+SNAPSHOT_EXPORT = Path("/run/featheryone/snapshots.json")
+
+def snapshots_json(warnings: list) -> dict | None:
+    try:
+        if time.time() - SNAPSHOT_EXPORT.stat().st_mtime > 600:
+            raise ValueError("stale")
+        snaps = json.loads(SNAPSHOT_EXPORT.read_text())
+    except (OSError, ValueError):
+        warnings.append("snapshots: the list in /run/featheryone/snapshots.json is missing or older than 10 min")
+        return None
+
+    def kind(s: dict) -> str:
+        tags = s.get("tags") or []
+        return s.get("kind") or ("daily" if "daily" in tags else tags[0] if tags else "manual")
+
+    def iso(ts) -> str:
+        return datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+
+    daily = [s["created"] for s in snaps if "daily" in (s.get("tags") or [])]
+    return {"count": len(snaps), "last_daily": iso(max(daily)) if daily else None,
+            "pre_dnf": sum(1 for s in snaps if s.get("kind") == "pre-dnf"),
+            "items": [{"id": s["name"], "time": iso(s["created"]), "type": kind(s), "note": s.get("comments") or ""}
+                      for s in sorted(snaps, key=lambda s: s["created"], reverse=True)]}
+
+def status() -> int:
+    print(f"FeatheryOne at {REPO}")
+    r = run(["sudo", "-n", SNAPSHOT_TOOL, "list", "--json"], timeout=60)
+    try:
+        snaps = json.loads(r.stdout)
+        daily = [s for s in snaps if "daily" in s["tags"]]
+        pre = [s for s in snaps if s["kind"] == "pre-dnf"]
+        last_daily = datetime.fromtimestamp(daily[-1]["created"]).isoformat(timespec="minutes") if daily else None
+        print(f"snapshots: {len(snaps)} total · last daily {age(last_daily)} · {len(pre)} pre-dnf")
+    except ValueError:
+        print(f"snapshots: could not list ({r.stderr.strip()[:120]})")
+    st = load_json(STATE / "backup.json", {"destinations": {}})
+    optional = optional_destinations()
+    for d in SENDERS:
+        e = st["destinations"].get(d, {})
+        extra = f" · last error: {e['error']}" if e.get("error") else ""
+        print(f"backup {DEST_LABELS[d]}{' (optional)' if d in optional else ''}: last good {age(e.get('last_ok'))}{extra}")
+    hst = load_json(STATE / "home-backup.json", {"destinations": {}})
+    for d in HOME_REPOS:
+        e = hst["destinations"].get(d, {})
+        extra = f" · {human(e.get('processed'))} covered" if e.get("processed") else ""
+        extra += f" · last error: {e['error']}" if e.get("error") else ""
+        extra += f" · check: {e['last_check_result']}" if e.get("last_check_result") else ""
+        print(f"home {DEST_LABELS[d]}{' (optional)' if d in optional else ''}: last good {age(e.get('last_ok'))}{extra}")
+    cap = load_json(STATE / "capture.json", {})
+    rep = capture(dry=True, quiet=True)
+    pending = len(rep["written"]) + len(rep["removed"])
+    print(f"mirror: captured {age(cap.get('time'))} · {pending} change(s) on the system since then"
+          + (f" · {len(rep['skipped'])} skipped" if rep["skipped"] else ""))
+    if (REPO / ".git").exists():
+        changes = run(["git", "-C", str(REPO), "status", "--porcelain"]).stdout.count("\n")
+        last = run(["git", "-C", str(REPO), "log", "-1", "--format=%h %cs %s"]).stdout.strip() or "no commits yet"
+        print(f"git: {changes} item(s) outside the last commit · last commit: {last}")
+    if shutil.which("desktop-auto-update"):
+        line = run(["desktop-auto-update", "status"]).stdout.splitlines()[:1]
+        print(f"auto-update: {line[0] if line else '?'}")
+    if BUILD_TOOL.exists():
+        r = run([sys.executable, str(BUILD_TOOL), "verify", "--summary"], timeout=120)
+        print(f"build local: {(r.stdout.strip().splitlines() or ['?'])[-1]}")
+    return 0
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="feathery", description=HELP_DESCRIPTION,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=HELP_COMMANDS)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    st = sub.add_parser("status")
+    st.add_argument("--json", action="store_true", help="stable JSON output, no sudo")
+    st.add_argument("--only", default="backup,home_backup,snapshots,auto_update,git",
+                    help="parts of the JSON, comma-separated (backup, home_backup, snapshots)")
+    c = sub.add_parser("capture"); c.add_argument("--dry-run", action="store_true")
+    sub.add_parser("drift")
+    b = sub.add_parser("backup"); b.add_argument("--only", action="append", choices=list(SENDERS))
+    b.add_argument("--no-capture", action="store_true")
+    sub.add_parser("auto")
+    r = sub.add_parser("restore"); r.add_argument("paths", nargs="+"); r.add_argument("--yes", action="store_true")
+    s = sub.add_parser("snapshot"); s.add_argument("args", nargs=argparse.REMAINDER)
+    g = sub.add_parser("settings"); g.add_argument("args", nargs=argparse.REMAINDER)
+    pl = sub.add_parser("palette"); pl.add_argument("args", nargs=argparse.REMAINDER)
+    hb = sub.add_parser("home-backup"); hb.add_argument("--only", action="append", choices=list(HOME_REPOS))
+    sub.add_parser("home-snapshots")
+    a = ap.parse_args()
+    if a.cmd == "settings":
+        return settings_cmd(a.args)
+    if a.cmd == "palette":
+        return palette_cmd(a.args)
+    if a.cmd in ("capture", "drift", "backup", "auto") and not (CONF / "capture.list").exists():
+        print("no ~/.config/featheryone/capture.list; see the wiki", file=sys.stderr)
+        return 1
+    if a.cmd == "status":
+        return status_json(set(a.only.split(","))) if a.json else status()
+    if a.cmd in ("capture", "drift"):
+        rep = capture(dry=a.cmd == "drift" or a.dry_run)
+        return 1 if rep["errors"] else 0
+    if a.cmd in ("backup", "auto", "home-backup"):
+        lock = take_lock(wait=a.cmd != "auto")
+        if lock is None:
+            print("another FeatheryOne backup is already running; this run was skipped")
+            return 0
+    if a.cmd == "backup":
+        return backup(a.only, not a.no_capture)
+    if a.cmd == "auto":
+        return auto()
+    if a.cmd == "home-backup":
+        return home_backup(a.only)
+    if a.cmd == "home-snapshots":
+        return home_snapshots()
+    if a.cmd == "restore":
+        return restore(a.paths, a.yes)
+    os.execvp("sudo", ["sudo", "-n", SNAPSHOT_TOOL, *a.args])
+
+if __name__ == "__main__":
+    import signal
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    sys.stdout.reconfigure(line_buffering=True)
+    raise SystemExit(main())

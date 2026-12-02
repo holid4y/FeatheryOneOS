@@ -1,0 +1,27 @@
+[package]
+name = "featheryd"
+description = "Single FeatheryOne binary: session daemon, CLI and launchers, picked by the argv[0] name"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+featheryone = { path = "../featheryone" }
+featheryone-root = { path = "../featheryone-root" }
+featheryone-session = { path = "../featheryone-session" }
+futures-util = "0.3.34"
+inotify = "0.11.5"
+libc = "0.2.191"
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt", "net", "io-util", "signal", "macros", "sync", "time"] }
+zbus = { version = "6.5.0", default-features = false, features = ["tokio"] }
+
+[dev-dependencies]
+featheryone-root = { path = "../featheryone-root" }
+libc = "0.2.191"
+serde_json = "1.0.154"
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time"] }
+zbus = { version = "6.5.0", default-features = false, features = ["tokio", "service"] }

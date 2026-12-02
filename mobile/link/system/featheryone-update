@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+user="${1:?user}"
+revalidate=0
+[[ ${2:-} == --revalidate ]] && revalidate=1
+log=/run/featheryone/update.log
+libexec=/usr/local/libexec/featheryone
+home=$(getent passwd "$user" | cut -d: -f6)
+mkdir -p /run/featheryone
+chmod 0755 /run/featheryone
+: > "$log"
+chmod 0644 "$log"
+
+phase() { echo "FEATHERYONE_PHASE $1" >> "$log"; }
+
+notify() {
+    systemd-run --machine="$user@" --user --quiet --collect --wait \
+        "$home/.local/bin/featheryone-notify" "$@" --app "Updates" >/dev/null 2>&1 || true
+}
+
+echo "start $(date -Iseconds)" >> "$log"
+phase update
+if (( revalidate )); then
+    /usr/bin/nobara-sync cli >> "$log" 2>&1
+else
+    /usr/bin/nobara-sync cli --all "$user" >> "$log" 2>&1
+fi
+code=$?
+
+phase check
+"$libexec/featheryone-update-check" >> "$log" 2>&1
+systemctl --machine="$user@" --user --no-block start desktop-update-check.service >/dev/null 2>&1 || true
+
+reboot=$(python3 -Ic 'import json; print(json.load(open("/var/lib/featheryone/system-updates.json"))["nobara"]["reboot_required"])' 2>/dev/null)
+if (( revalidate && code != 0 )); then
+    notify warning "The system update was not prepared" "Will try again on the next check. Details in the app (System)."
+elif (( revalidate )) && [[ $reboot == True ]]; then
+    notify info "System update ready again" "Packages installed after the previous preparation invalidated it; it was redone and installs on the next restart."
+elif (( code != 0 )); then
+    notify error "The system update failed" "Details in the app (System) or in /var/lib/nobara-updater/client.log."
+elif [[ $reboot == True ]]; then
+    notify info "Update ready for restart" "The apps are already updated. The rest of the system installs on the next boot."
+else
+    notify success "System updated" "Open apps use the new version when reopened."
+fi
+
+phase done
+echo "end $(date -Iseconds) code $code" >> "$log"
+exit "$code"

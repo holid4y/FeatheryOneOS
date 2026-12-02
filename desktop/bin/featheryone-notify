@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+QUEUE="${XDG_STATE_HOME:-$HOME/.local/state}/featheryone/notify-queue"
+
+send() {
+    local level=$1 title=$2 body=$3 app=$4 icon=$5 urgency
+    case $level in
+        info)     urgency=low;      : "${icon:=dialog-information}" ;;
+        success)  urgency=low;      : "${icon:=dialog-positive}" ;;
+        warning)  urgency=normal;   : "${icon:=dialog-warning}" ;;
+        error)    urgency=normal;   : "${icon:=dialog-error}" ;;
+        critical) urgency=critical; : "${icon:=dialog-error}" ;;
+    esac
+    notify-send -a "$app" -u "$urgency" -i "$icon" -h "string:x-featheryone-level:$level" -- "$title" "$body"
+}
+
+if [[ ${1:-} == --flush ]]; then
+    [[ -s $QUEUE ]] || exit 0
+    mv -f -- "$QUEUE" "$QUEUE.sending" || exit 0
+    while IFS=$'\x1f' read -r level title body app icon; do
+        send "$level" "$title" "${body//\\n/$'\n'}" "$app" "$icon"
+    done < "$QUEUE.sending"
+    rm -f -- "$QUEUE.sending"
+    exit 0
+fi
+
+level=${1:-}
+title=${2:-}
+body=${3:-}
+shift $(( $# < 3 ? $# : 3 ))
+app=FeatheryOne
+icon=
+while (( $# )); do
+    case $1 in
+        --app) app=${2:-$app}; shift 2 ;;
+        --icon) icon=${2:-}; shift 2 ;;
+        *) echo "featheryone-notify: unknown option: $1" >&2; exit 2 ;;
+    esac
+done
+case $level in
+    info|success|warning|error|critical) ;;
+    *) echo "usage: featheryone-notify <info|success|warning|error|critical> <title> [body] [--app NAME] [--icon ICON]" >&2; exit 2 ;;
+esac
+[[ -n $title ]] || { echo "featheryone-notify: missing title" >&2; exit 2; }
+
+if [[ $level == info || $level == success ]] && systemctl --user -q is-active gsr-replay.service 2>/dev/null; then
+    mkdir -p -- "${QUEUE%/*}"
+    clean() { local s=${1//$'\x1f'/ }; printf '%s' "${s//$'\n'/\\n}"; }
+    printf '%s\x1f%s\x1f%s\x1f%s\x1f%s\n' "$level" "$(clean "$title")" "$(clean "$body")" "$(clean "$app")" "$(clean "$icon")" >> "$QUEUE"
+    exit 0
+fi
+send "$level" "$title" "$body" "$app" "$icon"

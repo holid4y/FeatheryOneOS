@@ -1,0 +1,11 @@
+[Unit]
+Description=FeatheryOne: core boot steps before the login screen
+Before=plasmalogin.service display-manager.service
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/featheryone/featheryd root boot
+
+[Install]
+WantedBy=graphical.target

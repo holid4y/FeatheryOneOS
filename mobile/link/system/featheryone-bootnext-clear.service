@@ -1,0 +1,11 @@
+[Unit]
+Description=FeatheryOne: clear BootNext (the next boot goes back to normal)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/featheryone/featheryone-bootnext clear
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectHome=yes
+ProtectSystem=strict

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="transfers_channel">Transfers</string>
+    <string name="transfers_channel_detail">Downloads from the PC and uploads to it</string>
+    <string name="transfer_downloading">Downloading %1$s</string>
+    <string name="transfer_uploading">Uploading %1$s</string>
+    <string name="transfer_downloaded">%1$s downloaded</string>
+    <string name="transfer_uploaded">%1$s reached the PC</string>
+    <string name="transfer_tap_to_open">Tap to open</string>
+    <string name="transfer_cancel">Cancel</string>
+</resources>

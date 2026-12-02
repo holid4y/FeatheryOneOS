@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="clips_title">Clips</string>
+    <string name="clips_all">All</string>
+    <string name="clips_period_all">Any date</string>
+    <string name="clips_period_today">Today</string>
+    <string name="clips_period_week">Last 7 days</string>
+    <string name="clips_period_month">Last 30 days</string>
+    <string name="clips_empty">No clips here. F8 saves the last 30 s of the running game.</string>
+    <string name="clips_empty_filter">No clips match this filter.</string>
+    <string name="clips_retry">Retry</string>
+    <string name="clips_transfers">Transfers</string>
+    <string name="clips_settings">Settings</string>
+    <string name="clips_no_game">No game</string>
+    <string name="player_back">Back</string>
+    <string name="player_listen">What you hear</string>
+    <string name="player_save">Save to phone</string>
+    <string name="player_save_original">Original</string>
+    <string name="player_save_mix">Mixed</string>
+    <string name="player_share">Share</string>
+    <string name="player_trash">Trash</string>
+    <string name="player_delete">Delete permanently</string>
+    <string name="player_trash_question">Move to the PC trash?</string>
+    <string name="player_trash_detail">You can restore it from COSMIC Files.</string>
+    <string name="player_delete_question">Delete this clip permanently?</string>
+    <string name="player_cancel">Cancel</string>
+    <string name="player_mix_title">Tracks in the mix</string>
+    <string name="player_mix_save">Save mix</string>
+    <string name="player_mix_share">Share mix</string>
+    <string name="player_mix_hint">The PC merges the chosen tracks into one, without saving anything there.</string>
+    <plurals name="clips_count">
+        <item quantity="one">%1$d clip</item>
+        <item quantity="other">%1$d clips</item>
+    </plurals>
+    <plurals name="player_original_hint">
+        <item quantity="one">The original has %1$d audio track.</item>
+        <item quantity="other">The original keeps the %1$d tracks separate.</item>
+    </plurals>
+    <string name="player_no_audio">This clip has no audio.</string>
+    <string name="player_edit">Edit</string>
+    <string name="player_medal_readonly">Medal clip: to delete it, use Medal on Windows.</string>
+    <string name="clips_medal">Medal</string>
+    <string name="clips_editing">Editing %1$s: %2$d%%</string>
+
+    <string name="editor_title">Edit clip</string>
+    <string name="editor_trim">Trim</string>
+    <string name="editor_play">Play</string>
+    <string name="editor_pause">Pause</string>
+    <string name="editor_start_here">Start here</string>
+    <string name="editor_end_here">End here</string>
+    <string name="editor_trim_hint">Drag the handles on the strip, or set the start and end where the preview is (%1$s).</string>
+    <string name="editor_filmstrip">Trim from %1$s to %2$s. Drag the handles to change it.</string>
+    <string name="editor_crop">Crop</string>
+    <string name="editor_crop_none">No crop</string>
+    <string name="editor_crop_free">Free</string>
+    <string name="editor_crop_wide">16:9</string>
+    <string name="editor_crop_tall">9:16 vertical</string>
+    <string name="editor_crop_square">1:1</string>
+    <string name="editor_crop_classic">4:3</string>
+    <string name="editor_crop_hint">Drag the rectangle to move it and the corners to resize it.</string>
+    <string name="editor_audio">Audio</string>
+    <string name="editor_no_audio">This clip has no audio.</string>
+    <string name="editor_track_out">Outside the clip</string>
+    <string name="editor_listen">Listen to %1$s in the preview</string>
+    <string name="editor_listen_hint">The preview plays one track at a time. Volume and mix apply to the saved clip.</string>
+    <string name="editor_mix">Merge into a single track</string>
+    <string name="editor_mix_hint">Good for sending to apps that only play the first track.</string>
+    <string name="editor_summary_length">Ends up at %1$s</string>
+    <string name="editor_summary_crop">cropped to %1$d×%2$d</string>
+    <string name="editor_summary_silent">no sound</string>
+    <plurals name="editor_summary_tracks">
+        <item quantity="one">%1$d audio track</item>
+        <item quantity="other">%1$d audio tracks</item>
+    </plurals>
+    <plurals name="editor_summary_mixed">
+        <item quantity="one">%1$d track</item>
+        <item quantity="other">%1$d tracks merged</item>
+    </plurals>
+    <string name="editor_recode_hint">The PC re-encodes the video on the GPU. It takes a few seconds.</string>
+    <string name="editor_copy_hint">The video is copied as is, so it is ready in an instant.</string>
+    <string name="editor_original_hint">Saved as a new clip; the original stays as it is.</string>
+    <string name="editor_medal_hint">The new clip goes into the Linux clips; the Medal one stays as it is.</string>
+    <string name="editor_working">Editing on the PC: %1$d%%</string>
+    <string name="editor_cancel">Cancel</string>
+    <string name="editor_save">Save as new clip</string>
+</resources>

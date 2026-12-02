@@ -1,0 +1,408 @@
+#!/usr/bin/python3
+import fcntl
+import io
+import json
+import os
+from pathlib import Path
+import sqlite3
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import tomllib
+
+h = Path.home()
+CAELESTIA_PY = h/'.local/share/pipx/venvs/caelestia/bin/python'
+SET_WALLPAPER = '''
+
+import shutil
+import sys
+from pathlib import Path
+from caelestia.utils import wallpaper
+STATE = {"content": False, "seed": None, "extra": [], "all": []}
+import json as _json, os as _os, re as _re
+def _featheryone_palette():
+    try:
+        p = _json.load(open(_os.path.expanduser("~/.config/featheryone/settings.json"))).get("palette", {})
+        p = p if isinstance(p, dict) else {}
+    except Exception:
+        p = {}
+    try:
+        p.update(_json.loads(_os.environ.get("FEATHERY_PALETTE_OVERRIDE") or "{}"))
+    except Exception:
+        pass
+    variants = {"tonalspot", "vibrant", "expressive", "content", "fidelity", "fruitsalad", "rainbow", "neutral", "monochrome"}
+    seed = p.get("customSeed") if p.get("mode") == "custom" else None
+    return {
+        "variant": p.get("variant") if p.get("variant") in variants else "auto",
+        "lightDark": p.get("lightDark") if p.get("lightDark") in ("light", "dark") else "auto",
+        "multicolor": p.get("multicolor") is not False,
+        "seed": seed if isinstance(seed, str) and _re.fullmatch(r"#[0-9a-fA-F]{6}", seed) else None,
+    }
+FP = _featheryone_palette()
+smart = wallpaper.get_smart_opts
+def opts(wall, cache):
+    o = dict(smart(wall, cache))
+    if FP["variant"] != "auto":
+        o["variant"] = FP["variant"]
+    elif o.get("variant") != "neutral" or FP["seed"]:
+        o["variant"] = "content"
+    if FP["lightDark"] != "auto":
+        o["mode"] = FP["lightDark"]
+    STATE["content"] = o["variant"] == "content" and FP["multicolor"] and not FP["seed"]
+    return o
+wallpaper.get_smart_opts = opts
+from materialyoucolor.hct import Hct
+from materialyoucolor.quantize import ImageQuantizeCelebi
+from materialyoucolor.palettes.tonal_palette import TonalPalette
+from materialyoucolor.dislike.dislike_analyzer import DislikeAnalyzer
+import caelestia.utils.material as material
+import caelestia.utils.material.generator as gen
+
+def hue_dist(a, b):
+    d = abs(a - b) % 360
+    return min(d, 360 - d)
+
+def small(image, side=1280):
+    from PIL import Image
+    im = Image.open(image)
+    if max(im.size) <= side:
+        return image
+    im.thumbnail((side, side), Image.Resampling.LANCZOS)
+    out = Path(str(image) + '.q.png')
+    im.save(out)
+    return out
+def image_accents(image, n=4, min_share=0.03, sep=40):
+    q = ImageQuantizeCelebi(str(small(image)), 1, 128)
+    total = sum(q.values())
+    cols = [(h, p / total) for h, p in ((Hct.from_int(c), p) for c, p in q.items()) if h.chroma >= 16 and 12 < h.tone < 98.5]
+    chromatic = sum(p for _, p in cols)
+    found = []
+    for h, p in sorted(cols, key=lambda hp: hp[1] * min(hp[0].chroma, 80), reverse=True):
+        if len(found) == n:
+            break
+        if any(hue_dist(h.hue, a.hue) < sep for a in found):
+            continue
+        if sum(w for c, w in cols if hue_dist(c.hue, h.hue) <= 30) >= min_share * chromatic:
+            found.append(h)
+    return found
+
+score = material.get_score_for_image
+def mid_tone(image, cache_base):
+    if FP["seed"]:
+        s = Hct.from_int(int("ff" + FP["seed"][1:], 16))
+        STATE["extra"], STATE["all"] = [], []
+        return Hct.from_hct(s.hue, s.chroma, min(max(s.tone, 30.0), 65.0))
+    s = score(image, cache_base)
+    seed = Hct.from_hct(s.hue, s.chroma, min(max(s.tone, 30.0), 65.0))
+    STATE["extra"], STATE["all"] = [], []
+    if STATE["content"]:
+        try:
+            acc = image_accents(image)
+            STATE["extra"] = [a for a in acc if hue_dist(a.hue, seed.hue) > 40][:2]
+            STATE["all"] = [seed] + [a for a in acc if hue_dist(a.hue, seed.hue) > 20]
+        except Exception as e:
+            print(f"accent extraction failed ({e!r}); single-seed palette", file=sys.stderr)
+    return seed
+material.get_score_for_image = mid_tone
+
+stock_scheme = gen.get_scheme
+def multi_seed_scheme(name):
+    cls = stock_scheme(name)
+    if name != "content" or not STATE["extra"]:
+        return cls
+    def build(source_color_hct, is_dark, contrast_level):
+        s = cls(source_color_hct=source_color_hct, is_dark=is_dark, contrast_level=contrast_level)
+        sec = STATE["extra"][0]
+        s.secondary_palette = TonalPalette.from_hue_and_chroma(sec.hue, max(24.0, min(sec.chroma * 0.6, 40.0)))
+        if len(STATE["extra"]) > 1:
+            ter = DislikeAnalyzer.fix_if_disliked(STATE["extra"][1])
+            s.tertiary_palette = TonalPalette.from_hue_and_chroma(ter.hue, min(ter.chroma, 64.0))
+        return s
+    return build
+gen.get_scheme = multi_seed_scheme
+
+stock_harmonize = gen.harmonize
+def harmonize(from_hct, to_hct, tone_boost):
+    if len(STATE["all"]) < 2:
+        return stock_harmonize(from_hct, to_hct, tone_boost)
+    near = min(STATE["all"], key=lambda a: hue_dist(a.hue, from_hct.hue))
+    d = hue_dist(near.hue, from_hct.hue)
+    if d < 50:
+        target, rot = near, d * 0.75 * min(1.0, (50 - d) / 30)
+    else:
+        target, rot = to_hct, min(hue_dist(from_hct.hue, to_hct.hue) * 0.8, 10)
+    hue = (from_hct.hue + rot * gen.rotation_direction(from_hct.hue, target.hue)) % 360
+    return Hct.from_hct(hue, from_hct.chroma, from_hct.tone * (1 + tone_boost))
+gen.harmonize = harmonize
+
+stock_colours = material.get_colours_for_image
+def fresh_colours(image=None, scheme=None):
+    from caelestia.utils.paths import compute_hash, scheme_cache_dir, wallpaper_thumbnail_path
+    image = image or wallpaper_thumbnail_path
+    base = scheme_cache_dir / compute_hash(image)
+    if base.is_dir():
+        for d in base.iterdir():
+            if d.is_dir():
+                shutil.rmtree(d, ignore_errors=True)
+    return stock_colours(image, scheme)
+material.get_colours_for_image = fresh_colours
+if sys.argv[1] == "--preview":
+    from caelestia.utils.scheme import get_scheme
+    from caelestia.utils.paths import compute_hash, wallpapers_cache_dir
+    frame = Path(sys.argv[2]).resolve()
+    cache = wallpapers_cache_dir / compute_hash(frame)
+    thumb = wallpaper.get_thumb(frame, cache)
+    sch = get_scheme()
+    o = wallpaper.get_smart_opts(frame, cache)
+    sch._mode, sch._variant = o["mode"], o["variant"]
+    print(_json.dumps({"mode": sch._mode, "variant": sch._variant, "colours": material.get_colours_for_image(thumb, sch)}))
+else:
+    wallpaper.set_wallpaper(Path(sys.argv[1]), False)
+'''
+
+def frame_stats(path):
+    out = subprocess.run(['ffmpeg', '-loglevel', 'error', '-i', str(path), '-vf', 'signalstats,metadata=print:file=-', '-f', 'null', '-'], capture_output=True, text=True, timeout=30).stdout
+    frames, cur = [], {}
+    for line in out.splitlines():
+        if line.startswith('frame:') and cur:
+            frames.append(cur); cur = {}
+        if 'lavfi.signalstats.' in line:
+            k, _, v = line.split('lavfi.signalstats.', 1)[1].partition('=')
+            cur[k] = float(v)
+    if cur:
+        frames.append(cur)
+    return frames
+
+def is_blank(st):
+    return st.get('YHIGH', 0) - st.get('YLOW', 0) < 8 and st.get('SATAVG', 0) < 2
+
+def is_flat(path):
+    raw = subprocess.run(['ffmpeg', '-loglevel', 'error', '-i', str(path), '-vf', 'scale=32:18:flags=area,format=gray',
+                          '-frames:v', '1', '-f', 'rawvideo', '-'], capture_output=True, timeout=30).stdout
+    if len(raw) < 32 * 18:
+        return True
+    mean = sum(raw) / len(raw)
+    return (sum((b - mean) ** 2 for b in raw) / len(raw)) ** 0.5 < 4
+
+def best_frame(source, output):
+    with tempfile.TemporaryDirectory(prefix='wallpaper-scan-', dir=cache) as scan:
+        subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-i', str(source), '-vf', "select='not(mod(n\\,6))',scale=1280:1280:force_original_aspect_ratio=decrease", '-fps_mode', 'vfr', '-frames:v', '40', str(Path(scan)/'f%03d.png')], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        scored = []
+        for f in sorted(Path(scan).glob('f*.png')):
+            st = (frame_stats(f) or [{}])[0]
+            if not is_blank(st):
+                scored.append((st.get('SATAVG', 0) + (st.get('YHIGH', 0) - st.get('YLOW', 0)) / 10, f))
+        if not scored:
+            return False
+        max(scored)[1].replace(output)
+        return True
+
+class SceneFiles:
+    def __init__(self, path):
+        self.dir, self.pkg, self.index = None, None, {}
+        if path.is_file() and path.suffix == '.pkg':
+            self.pkg = path
+            with path.open('rb') as f:
+                def u32(): return struct.unpack('<I', f.read(4))[0]
+                def name(): return f.read(u32()).decode('utf-8', 'replace')
+                name()
+                entries = [(name(), u32(), u32()) for _ in range(u32())]
+                base = f.tell()
+            self.index = {n: (base + off, size) for n, off, size in entries}
+        else:
+            self.dir = path if path.is_dir() else path.parent
+
+    def read(self, name):
+        if self.pkg:
+            if name not in self.index:
+                return None
+            off, size = self.index[name]
+            with self.pkg.open('rb') as f:
+                f.seek(off)
+                return f.read(size)
+        p = self.dir/name
+        return p.read_bytes() if p.is_file() else None
+
+def tex_image(data):
+    r = io.BytesIO(data)
+    def cstr():
+        out = b''
+        while (c := r.read(1)) not in (b'\0', b''):
+            out += c
+        return out.decode('ascii', 'replace')
+    def i32(): return struct.unpack('<i', r.read(4))[0]
+    if cstr() != 'TEXV0005' or cstr() != 'TEXI0001':
+        return None
+    fmt = i32(); i32(); i32(); i32(); i32(); i32(); i32()
+    texb = cstr()
+    if texb not in ('TEXB0001', 'TEXB0002', 'TEXB0003', 'TEXB0004'):
+        return None
+    i32()
+    freeimage = i32() if texb in ('TEXB0003', 'TEXB0004') else -1
+    if texb == 'TEXB0004':
+        i32()
+    i32()
+    w, hgt = i32(), i32()
+    lz4 = i32() if texb != 'TEXB0001' else 0
+    if texb != 'TEXB0001':
+        i32()
+    payload = r.read(i32())
+    if lz4:
+        return None
+    if (freeimage != -1 or payload[4:8] == b'ftyp' or payload[:8] == b'\x89PNG\r\n\x1a\n'
+            or payload[:3] == b'\xff\xd8\xff' or payload[:4] == b'GIF8'
+            or (payload[:4] == b'RIFF' and payload[8:12] == b'WEBP')):
+        return ('file', payload)
+    if fmt == 0 and len(payload) >= w * hgt * 4:
+        return ('rgba', w, hgt, payload[:w * hgt * 4])
+    return None
+
+def vec(value, n):
+    if isinstance(value, dict):
+        value = value.get('value')
+    parts = [float(x) for x in str(value).split()] if value is not None else []
+    return (parts + [1.0] * n)[:n]
+
+PALETTE_SCALE = 'scale=1920:1920:force_original_aspect_ratio=decrease'
+FULLRES = Path(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[1] == '--fullres' else None
+FINAL = 'scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080' if FULLRES else PALETTE_SCALE
+
+def scene_frame(path, output, work, final=PALETTE_SCALE):
+    files = SceneFiles(path)
+    raw = files.read('scene.json')
+    if not raw:
+        return False
+    scene = json.loads(raw)
+    proj = scene.get('general', {}).get('orthogonalprojection') or {}
+    if not isinstance(proj, dict) or not proj.get('width'):
+        return False
+    W, H = int(proj['width']), int(proj['height'])
+    clear = vec(scene.get('general', {}).get('clearcolor', '0 0 0'), 3)
+    inputs, layers, largest = [], [], 0.0
+    for obj in scene.get('objects', []):
+        visible = obj.get('visible', True)
+        if isinstance(visible, dict):
+            visible = visible.get('value', True)
+        if not visible or not isinstance(obj.get('image'), str) or len(layers) >= 16:
+            continue
+        try:
+            model = json.loads(files.read(obj['image']) or 'null')
+            material = json.loads(files.read(model['material']) or 'null')
+            texture = material['passes'][0]['textures'][0]
+            img = tex_image(files.read(f'materials/{texture}.tex') or b'')
+        except (TypeError, KeyError, IndexError, ValueError, struct.error):
+            continue
+        if not img:
+            continue
+        ox, oy, _ = vec(obj.get('origin'), 3)
+        sx, sy, _ = vec(obj.get('scale'), 3)
+        size = vec(obj.get('size'), 2) if obj.get('size') else [W, H]
+        w, hh = abs(size[0] * sx), abs(size[1] * sy)
+        if w * hh < 0.05 * W * H:
+            continue
+        largest = max(largest, min(w, W) * min(hh, H) / (W * H))
+        src = work/f'layer{len(layers)}'
+        if img[0] == 'file':
+            src.write_bytes(img[1])
+            inputs += ['-i', str(src)]
+        else:
+            src.write_bytes(img[3])
+            inputs += ['-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', f'{img[1]}x{img[2]}', '-i', str(src)]
+        flips = (',hflip' if sx < 0 else '') + (',vflip' if sy < 0 else '')
+        alpha = float(obj.get('alpha', 1) if not isinstance(obj.get('alpha'), dict) else obj['alpha'].get('value', 1))
+        fade = f',colorchannelmixer=aa={alpha:.3f}' if alpha < 1 else ''
+        layers.append((round(w), round(hh), round(ox - w / 2), round(H - oy - hh / 2), flips + fade))
+    if not layers or largest < 0.6:
+        return False
+    colour = '0x%02x%02x%02x' % tuple(int(max(0, min(1, c)) * 255) for c in clear)
+    graph, prev = [f'color=c={colour}:s={W}x{H}[c0]'], 'c0'
+    for i, (w, hh, x, y, extra) in enumerate(layers):
+        graph.append(f'[{i}:v]format=rgba,scale={w}:{hh}{extra}[l{i}]')
+        graph.append(f'[{prev}][l{i}]overlay={x}:{y}:format=auto[c{i + 1}]')
+        prev = f'c{i + 1}'
+    graph.append(f'[{prev}]{final}[out]')
+    subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', *inputs, '-filter_complex', ';'.join(graph), '-map', '[out]', '-frames:v', '1', str(output)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+    return (output.exists() and output.stat().st_size > 0 and not is_blank((frame_stats(output) or [{}])[0])
+            and not is_flat(output))
+
+if len(sys.argv) > 1 and sys.argv[1] == '--preview':
+    frame = h/'.cache/caelestia/waywallen-frame.png'
+    if not frame.exists():
+        raise SystemExit('sem quadro da paleta ainda: troque o wallpaper uma vez')
+    with (h/'.cache/caelestia/waywallen-palette.lock').open('w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        r = subprocess.run([str(CAELESTIA_PY), '-c', SET_WALLPAPER, '--preview', str(frame)], capture_output=True, text=True, timeout=60)
+    sys.stdout.write(r.stdout)
+    sys.stderr.write(r.stderr)
+    raise SystemExit(r.returncode)
+
+cache = h/'.cache/caelestia'
+cache.mkdir(parents=True, exist_ok=True)
+with (cache/'waywallen-palette.lock').open('w') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    conf = tomllib.loads((h/'.config/waywallen/config.toml').read_text())
+    item_id = conf.get('global', {}).get('last_wallpaper')
+    if not item_id:
+        raise SystemExit('No active wallpaper')
+    db = h/'.local/share/waywallen/waywallen-v2.db'
+    with sqlite3.connect(f'file:{db}?mode=ro', uri=True, timeout=5) as c:
+        row = c.execute('SELECT l.path, i.path, i.type, i.preview_path FROM item i JOIN library l ON l.id=i.library_id WHERE i.id=?', (item_id,)).fetchone()
+    if not row:
+        raise SystemExit(f'Wallpaper {item_id} not found')
+    root, rel, kind, preview = row
+    source = Path(root)/rel
+    scene_path = source if kind == 'scene' else None
+    if kind not in ('image', 'video'):
+        candidates = []
+        if preview:
+            candidates.extend([Path(preview), Path(root)/preview, source/preview, source.parent/preview])
+        directory = source if source.is_dir() else source.parent
+        project = directory/'project.json'
+        if project.exists():
+            data = json.loads(project.read_text())
+            if data.get('preview'):
+                candidates.append(directory/data['preview'])
+        candidates += [directory/n for n in ('preview.jpg', 'preview.png', 'preview.gif')]
+        source = next((p for p in candidates if p.is_file()), None)
+        if source is None:
+            raise SystemExit(f'No palette preview for {kind} wallpaper {item_id}')
+    if not source.is_file():
+        raise SystemExit(f'Wallpaper file unavailable: {source}')
+    frame = cache/'waywallen-frame.png'
+    with tempfile.TemporaryDirectory(prefix='wallpaper-frame-', dir=cache) as temp:
+        output = Path(temp)/'frame.png'
+        seek = sys.argv[1] if len(sys.argv)>1 and not FULLRES else '10'
+        composed = False
+        if scene_path:
+            try:
+                composed = scene_frame(scene_path, output, Path(temp), FINAL)
+            except (OSError, ValueError, struct.error, subprocess.SubprocessError) as e:
+                print(f'scene layers unreadable ({e!r}); using the preview', file=sys.stderr)
+            if composed:
+                source = scene_path
+            else:
+                output.unlink(missing_ok=True)
+        seeks = [] if composed else [seek, None] if kind == 'video' else [None]
+        for at in seeks:
+            seek_args = ['-ss', at] if at is not None else []
+            subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', *seek_args, '-i', str(source), '-frames:v', '1', '-vf', FINAL, str(output)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            if output.exists() and output.stat().st_size:
+                break
+        else:
+            if not composed:
+                raise SystemExit(f'Cannot extract wallpaper frame from {source}')
+        if not composed and is_blank((frame_stats(output) or [{}])[0]) and not best_frame(source, output):
+            print(f'Only blank frames in {source.name}; palette unchanged')
+            raise SystemExit(0)
+        if FULLRES:
+            shutil.copyfile(output, FULLRES)
+            raise SystemExit(0)
+        output.replace(frame)
+    try:
+        subprocess.run([str(CAELESTIA_PY), '-c', SET_WALLPAPER, str(frame)], check=True, timeout=40)
+    except (OSError, subprocess.CalledProcessError) as e:
+        print(f'content variant unavailable ({e}); using caelestia defaults', file=sys.stderr)
+        subprocess.run(['caelestia', 'wallpaper', '-f', str(frame)], check=True, timeout=40)
+    print('Palette derived from:', source.name)

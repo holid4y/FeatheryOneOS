@@ -1,0 +1,11 @@
+target/
+__pycache__/
+*.pyc
+private/
+*.apk
+*.keystore
+*.jks
+keystore.properties
+.idea/
+.vscode/
+.DS_Store
