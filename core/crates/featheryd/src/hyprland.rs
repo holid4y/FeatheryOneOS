@@ -1,3 +1,9 @@
+//! Hyprland events: the event socket (`.socket2.sock`) delivers `openwindow`, `closewindow`,
+//! `windowtitle` and `monitoradded`, and the window `pid` comes from the request socket
+//! (`j/clients`). Every (re)connection becomes an `Event::Connected` carrying the request socket,
+//! so the windows that are already open can be scanned. Without Hyprland, or after it exits, it
+//! waits for the instance directory to reappear through inotify, with no periodic polling.
+
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -14,23 +20,31 @@ const REQUESTS: &str = ".socket.sock";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowOpened {
+    /// As in `j/clients`: `0x` + hexadecimal.
     pub address: String,
     pub class: String,
     pub title: String,
     pub pid: Option<u32>,
 }
 
+/// An event from socket2 that the daemon uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
+    /// (Re)connected to a Hyprland instance; the value is the request socket path, used to scan
+    /// the windows that were already open.
     Connected(PathBuf),
     Open(WindowOpened),
     Close(String),
-
+    /// A window title changed: the game decision is redone while the window is re-checked (TF2's
+    /// "Loader Authentication").
     Title(String),
-
+    /// A monitor was added: monitors are queried again to route whatever was left without the
+    /// main one.
     MonitorAdded,
+    MonitorRemoved,
 }
 
+/// `openwindow>>ADDRESS,WORKSPACE,CLASS,TITLE` (the title may contain commas).
 pub fn parse_open(line: &str) -> Option<(String, String, String)> {
     let data = line.strip_prefix("openwindow>>")?;
     let mut fields = data.splitn(4, ',');
@@ -41,11 +55,14 @@ pub fn parse_open(line: &str) -> Option<(String, String, String)> {
     Some((format!("0x{address}"), class.to_owned(), title.to_owned()))
 }
 
+/// `closewindow>>ADDRESS`.
 pub fn parse_close(line: &str) -> Option<String> {
     let address = line.strip_prefix("closewindow>>")?;
     Some(format!("0x{address}"))
 }
 
+/// `windowtitle>>ADDRESS,TITLE` and `windowtitlev2`: only the address matters, the rest of the
+/// decision comes from `j/clients` at that moment.
 pub fn parse_title(line: &str) -> Option<String> {
     let data = line
         .strip_prefix("windowtitle>>")
@@ -53,6 +70,14 @@ pub fn parse_title(line: &str) -> Option<String> {
     Some(format!("0x{}", data.split(',').next().unwrap_or("")))
 }
 
+/// Any `monitorremoved...`.
+pub fn is_monitor_removed(line: &str) -> bool {
+    line.split(">>")
+        .next()
+        .is_some_and(|name| name.starts_with("monitorremoved"))
+}
+
+/// Any `monitoradded...`.
 pub fn is_monitor_added(line: &str) -> bool {
     line.split(">>")
         .next()
@@ -67,6 +92,7 @@ pub struct Hyprland {
 }
 
 impl Hyprland {
+    /// `runtime` is `XDG_RUNTIME_DIR`; `signature` is the inherited `HYPRLAND_INSTANCE_SIGNATURE`.
     pub fn new(runtime: &Path, signature: Option<OsString>) -> Self {
         Self {
             hypr_dir: runtime.join("hypr"),
@@ -80,7 +106,7 @@ impl Hyprland {
         loop {
             let Some((instance, events)) = self.connected.as_mut() else {
                 self.connect().await;
-
+                // The initial scan runs on every (re)connection, with the request socket at hand.
                 let requests = self
                     .connected
                     .as_ref()
@@ -109,6 +135,9 @@ impl Hyprland {
                     }
                     if is_monitor_added(&line) {
                         return Event::MonitorAdded;
+                    }
+                    if is_monitor_removed(&line) {
+                        return Event::MonitorRemoved;
                     }
                 }
                 Ok(None) | Err(_) => {
@@ -146,7 +175,7 @@ impl Hyprland {
                     "core",
                     "hyprland.unavailable",
                     &format!(
-                        "no Hyprland at {}: windows are not tracked until it appears",
+                        "no Hyprland at {}: windows are not tracked until it shows up",
                         self.hypr_dir.display()
                     ),
                 );
@@ -156,13 +185,14 @@ impl Hyprland {
                     Priority::Warning,
                     "core",
                     "hyprland.watch-failed",
-                    &format!("cannot wait for Hyprland to appear: {e}"),
+                    &format!("cannot wait for Hyprland to show up: {e}"),
                 );
                 std::future::pending::<()>().await;
             }
         }
     }
 
+    /// The inherited instance first; then the others, newest to oldest.
     fn candidates(&self) -> Vec<PathBuf> {
         let mut found: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&self.hypr_dir)
             .into_iter()
@@ -190,6 +220,9 @@ impl Hyprland {
         ordered
     }
 
+    /// Waits for any change in the `hypr/` directory (or in the runtime directory, if it does
+    /// not exist yet) and in the instance directories that already exist, where the sockets
+    /// appear.
     async fn wait_for_change(&self) -> io::Result<()> {
         let inotify = Inotify::init()?;
         let mask = WatchMask::CREATE | WatchMask::MOVED_TO | WatchMask::DELETE_SELF;
@@ -205,7 +238,7 @@ impl Hyprland {
             watches.add(runtime, mask)?;
         }
         let mut events = inotify.into_event_stream(vec![0u8; 1024])?;
-
+        // Something may have appeared between the last attempt and the watch: check before sleeping.
         if !self.candidates().is_empty() {
             return Ok(());
         }
@@ -216,10 +249,11 @@ impl Hyprland {
     }
 }
 
+/// The window `pid` from `j/clients`; none if there is no reply or no such window.
 async fn client_pid(instance: &Path, address: &str) -> Option<u32> {
     let mut stream = UnixStream::connect(instance.join(REQUESTS)).await.ok()?;
     stream.write_all(b"j/clients").await.ok()?;
-
+    // Close the write side before reading, like hyprctl: the server replies and ends.
     stream.shutdown().await.ok()?;
     let mut reply = Vec::new();
     stream.read_to_end(&mut reply).await.ok()?;
@@ -247,15 +281,15 @@ mod tests {
             Some(("0x55d1a2b3".into(), "kitty".into(), "~".into()))
         );
         assert_eq!(
-            parse_open("openwindow>>aa,2,steam_app_440,Team Fortress 2, a volta"),
+            parse_open("openwindow>>aa,2,steam_app_440,Team Fortress 2, again"),
             Some((
                 "0xaa".into(),
                 "steam_app_440".into(),
-                "Team Fortress 2, a volta".into()
+                "Team Fortress 2, again".into()
             ))
         );
         assert_eq!(parse_open("closewindow>>55d1a2b3"), None);
-        assert_eq!(parse_open("openwindow>>sem-campos"), None);
+        assert_eq!(parse_open("openwindow>>no-fields"), None);
     }
 
     #[test]
@@ -271,20 +305,24 @@ mod tests {
     #[test]
     fn title_and_monitor_lines_become_events() {
         assert_eq!(
-            parse_title("windowtitle>>55d1,Novo título"),
+            parse_title("windowtitle>>55d1,New title"),
             Some("0x55d1".into())
         );
         assert_eq!(
-            parse_title("windowtitlev2>>55d1,1,Novo título"),
+            parse_title("windowtitlev2>>55d1,1,New title"),
             Some("0x55d1".into())
         );
         assert_eq!(parse_title("openwindow>>55d1,1,kitty,~"), None);
         assert!(is_monitor_added("monitoradded>>DP-2"));
         assert!(is_monitor_added("monitoraddedv2>>2,DP-2,desc"));
         assert!(!is_monitor_added("monitorremoved>>DP-2"));
+        assert!(is_monitor_removed("monitorremovedv2>>2,DP-2,desc"));
+        assert!(!is_monitor_removed("monitoradded>>DP-2"));
         assert!(!is_monitor_added("windowtitle>>55d1,x"));
     }
 
+    /// Fake Hyprland: answers `j/clients` with `clients` and sends the lines received on the
+    /// channel to the event socket of whoever connects.
     struct FakeHyprland {
         lines: mpsc::UnboundedSender<String>,
         tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -338,7 +376,7 @@ mod tests {
     async fn next(hypr: &mut Hyprland) -> Event {
         timeout(Duration::from_secs(5), hypr.next_event())
             .await
-            .expect("nenhum evento chegou")
+            .expect("no event arrived")
     }
 
     #[tokio::test]
@@ -355,19 +393,19 @@ mod tests {
             Event::Connected(instance.join(REQUESTS))
         );
         fake.send("activewindow>>kitty,~");
-        fake.send("openwindow>>bb20,2,helium,Nova aba");
+        fake.send("openwindow>>bb20,2,helium,New tab");
         assert_eq!(
             next(&mut hypr).await,
             Event::Open(WindowOpened {
                 address: "0xbb20".into(),
                 class: "helium".into(),
-                title: "Nova aba".into(),
+                title: "New tab".into(),
                 pid: Some(4242),
             })
         );
         fake.send("closewindow>>bb20");
         assert_eq!(next(&mut hypr).await, Event::Close("0xbb20".into()));
-        fake.send("windowtitle>>bb20,Outro título");
+        fake.send("windowtitle>>bb20,Another title");
         assert_eq!(next(&mut hypr).await, Event::Title("0xbb20".into()));
         fake.send("monitoraddedv2>>2,HDMI-A-1");
         assert_eq!(next(&mut hypr).await, Event::MonitorAdded);
@@ -376,7 +414,7 @@ mod tests {
     #[tokio::test]
     async fn it_reconnects_when_hyprland_comes_back() {
         let runtime = tempfile::tempdir().unwrap();
-        let first = runtime.path().join("hypr/primeira");
+        let first = runtime.path().join("hypr/first");
         let fake = FakeHyprland::start(&first, serde_json::json!([]));
         let mut hypr = Hyprland::new(runtime.path(), None);
         assert!(matches!(next(&mut hypr).await, Event::Connected(_)));
@@ -384,7 +422,7 @@ mod tests {
         assert!(matches!(next(&mut hypr).await, Event::Open(w) if w.class == "kitty"));
         fake.stop(&first);
 
-        let second = runtime.path().join("hypr/segunda");
+        let second = runtime.path().join("hypr/second");
         let waiting = tokio::spawn(async move {
             assert!(matches!(next(&mut hypr).await, Event::Connected(_)));
             next(&mut hypr).await
@@ -394,7 +432,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         fake.send("openwindow>>2,1,steam,Steam");
         let Event::Open(window) = waiting.await.unwrap() else {
-            panic!("esperava uma janela");
+            panic!("expected a window");
         };
         assert_eq!((window.class.as_str(), window.pid), ("steam", Some(7)));
     }
@@ -403,7 +441,7 @@ mod tests {
     async fn without_hyprland_it_waits_for_the_runtime_dir_to_get_one() {
         let runtime = tempfile::tempdir().unwrap();
         let mut hypr = Hyprland::new(runtime.path(), None);
-        let instance = runtime.path().join("hypr/tarde");
+        let instance = runtime.path().join("hypr/late");
         let waiting = tokio::spawn(async move {
             assert!(matches!(next(&mut hypr).await, Event::Connected(_)));
             next(&mut hypr).await

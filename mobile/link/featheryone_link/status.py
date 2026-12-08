@@ -1,3 +1,9 @@
+"""Builds /v1/status: one request feeds the whole Home screen.
+
+External programs are launched all at once and the /proc and /sys reads happen while they
+run. What changes slowly (shell, failed services, Waywallen, Hyprland version) is cached for
+30 s, because `qs` alone costs ~30 ms of CPU per call.
+"""
 from __future__ import annotations
 
 import json
@@ -14,12 +20,14 @@ from .sources.replay import Replay
 
 SLOW_TTL = 30.0
 FAILED = ["list-units", "--failed", "--output=json", "--no-pager"]
+# The backup changes at most hourly; asking feathery every 10 min is plenty.
 BACKUP_TTL = 600.0
 BACKUP_RETRY = 60.0
 BACKUP_FIRST_WAIT = 0.5
 BACKUP_LATE_HOURS = 36
 BACKUP_NAMES = {("backup", "disco"): "Mirror on disk", ("backup", "servidor"): "Mirror on server",
                 ("home_backup", "disco"): "Home on disk", ("home_backup", "servidor"): "Home on server"}
+
 
 class StatusCollector:
     def __init__(self, *, paths: Paths, runner, identity, desktop: Desktop, audio, replay: Replay,
@@ -101,6 +109,10 @@ class StatusCollector:
         return status
 
     def _backup_state(self) -> dict | None:
+        """Latest result of feathery status --json, which runs in parallel; the answer is picked up
+        on the next refresh. Only the first one, with the service freshly woken up, waits for it
+        for up to half a second (it takes about 90 ms), so the Home screen does not open with the
+        backup blank."""
         now = self._clock()
         self._take_backup(now)
         stale = self._backup is None or now - self._backup_at > BACKUP_TTL
@@ -162,6 +174,7 @@ class StatusCollector:
         self._slow, self._slow_at = state, self._clock()
         return state
 
+
 def backup_summary(text: str, now: datetime) -> dict | None:
     try:
         data = json.loads(text)
@@ -186,12 +199,20 @@ def backup_summary(text: str, now: datetime) -> dict | None:
     if not items:
         return None
     oks = [i["last_ok"] for i in items if i["last_ok"]]
+    # An optional destination (backup.serverOptional in feathery) shows in the detail but does not ask for attention.
     return {"last_ok": max(oks) if oks else None, "items": items,
             "late": any((i["late"] or i["error"]) and not i["optional"] for i in items)}
 
+
+# From lightest to most severe. "level" keeps the three old values for apps that do not know
+# "severity" yet: info asks for nothing (ok), warning asks for attention, error and critical are failures.
 SEVERITIES = ["ok", "info", "warning", "error", "critical"]
+# The text of the failed-unit findings (kind "unit") in pc-health and in the core.
+UNIT_PREFIX = "Service failed: "
 LEGACY_LEVEL = {"ok": "ok", "info": "ok", "warning": "attention", "error": "failed", "critical": "failed"}
+# The pc-health check runs every 6 h; a report older than that is no longer valid.
 PC_HEALTH_MAX_AGE = 7 * 3600
+
 
 def pc_health_problems(path, now: float) -> list[dict]:
     try:
@@ -204,17 +225,31 @@ def pc_health_problems(path, now: float) -> list[dict]:
             for p in data.get("problems") or []
             if isinstance(p, dict) and p.get("level") in SEVERITIES[2:] and p.get("text")]
 
+
 def health(status: dict) -> dict:
+    """Each reason with its severity.
+
+    info: ordinary news (update available, reboot to finish an update).
+    warning: deserves attention but nothing is broken (late backup, nearly full disk, unmounted HDD).
+    error: something failed or stopped working (failed service, unresponsive shell, full disk).
+    critical: needs immediate action (pc-health found a disk error, a missing GPU, a hardware fault).
+    """
     items: list[dict] = []
 
     def add(severity: str, text: str) -> None:
         items.append({"severity": severity, "text": text})
 
-    pc_health = status.get("pc_health") or []
+    units = status.get("services_failed") or []
+    failing = {u["unit"] for u in units}
+    pc_health = [
+        problem for problem in status.get("pc_health") or []
+        # A service that is back up is no longer a problem, even before the next pc-health run.
+        if problem.get("kind") != "unit" or problem["text"].removeprefix(UNIT_PREFIX) in failing
+    ]
     for problem in pc_health:
         add(problem["severity"], problem["text"])
+    # pc-health already reports space on the system disk and the HDD with its own text: do not repeat it.
     disk_reported = any(problem.get("kind") == "disk" for problem in pc_health)
-    units = status.get("services_failed") or []
     if units:
         names = ", ".join(u["unit"] for u in units[:3])
         more = f" and {len(units) - 3} more" if len(units) > 3 else ""
@@ -232,7 +267,7 @@ def health(status: dict) -> dict:
     backup = status.get("backup")
     if backup and backup.get("late"):
         broken = [i["name"] for i in backup["items"] if (i["late"] or i["error"]) and not i["optional"]]
-        add("warning", "Backup late: " + ", ".join(broken) + ".")
+        add("warning", "Backup is late: " + ", ".join(broken) + ".")
     for text in updates.notices(status.get("updates") or []):
         add("info", text)
 

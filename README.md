@@ -9,8 +9,9 @@ Waywallen wallpapers. The colours come from the wallpaper and reach the bar, the
 Steam and Discord.
 
 This repo has the pieces that keep it running: snapshots before changes, backups, a reproducible build
-of Hyprland and friends, a colour settings page inside the shell, a small Android app to check on and
-control the PC, and an experimental core in Rust.
+of Hyprland and friends, a colour settings page inside the shell (with an optional liquid glass
+look), a small Android app to check on and control the PC, a control panel for an old Android tablet
+over USB or Wi-Fi, and an experimental core in Rust that runs in shadow mode until I switch it on.
 
 It was made for my own machine. You can use it, but expect to adapt things.
 

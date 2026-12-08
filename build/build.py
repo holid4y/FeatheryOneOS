@@ -1,4 +1,24 @@
 #!/usr/bin/env python3
+"""build.py: reproducible build of Hyprland, Quickshell and their dependencies (FeatheryOne).
+
+Source of truth: versions.lock (exact commit, flags, patches and check of each
+component) + patches/. The clones in ~/src/hyprland-build/<repo> only serve as a store
+of git objects: the build happens in a clean worktree at .worktrees/<name>-<commit>, with
+the patches applied from the files. That way a change that only exists loose in the
+clone (with no .patch file) shows up in `verify` instead of vanishing in a `git checkout`.
+
+  verify [--summary] [NAMES...] lock x clones x installed (changes nothing)
+  plan [NAMES...]               shows the steps the build would run
+  build NAMES... [--install | --destdir DIR] [--jobs N]
+                                builds in the worktree; --install takes a Timeshift snapshot
+                                (featheryone-snapshot create pre-build) and installs with sudo;
+                                --destdir installs into a test folder, without sudo
+  lock-refresh NAMES...         records the clone's current commit/tag in the lock (after an update)
+  clean [NAMES...]              deletes the build worktrees (Hyprland takes ~3 GB; the build recreates it)
+
+Lock order = build order (dependencies first). Caelestia shell and CLI appear in the
+lock only as a record: desktop-auto-update is what updates both.
+"""
 from __future__ import annotations
 
 import argparse
@@ -11,8 +31,6 @@ import sys
 import tarfile
 from pathlib import Path
 
-HELP_DESCRIPTION = "build.py: reproducible build of Hyprland, Quickshell and dependencies (FeatheryOne)."
-
 BD = Path(__file__).resolve().parent
 LOCK = BD / "versions.lock"
 PATCHES = BD / "patches"
@@ -24,24 +42,29 @@ for var, val in (("PKG_CONFIG_PATH", "/usr/local/lib64/pkgconfig:/usr/local/lib/
                  ("PATH", "/usr/local/bin")):
     ENV[var] = val + (":" + ENV[var] if ENV.get(var) else "")
 
+
 def load_lock() -> dict:
     return json.loads(LOCK.read_text())
+
 
 def save_lock(lock: dict) -> None:
     tmp = LOCK.with_suffix(".tmp")
     tmp.write_text(json.dumps(lock, ensure_ascii=False, indent=2) + "\n")
     tmp.replace(LOCK)
 
+
 def sh(cmd, cwd=None, check=True, capture=False, env=None) -> subprocess.CompletedProcess:
     print("  $", " ".join(map(str, cmd)), flush=True) if not capture else None
     return subprocess.run(list(map(str, cmd)), cwd=cwd, check=check, text=True, env=env or ENV,
                           capture_output=capture)
+
 
 def git(repo: Path, *args, check=False) -> str:
     r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
     if check and r.returncode:
         raise RuntimeError(f"git {' '.join(args)} in {repo}: {r.stderr.strip()}")
     return r.stdout.strip()
+
 
 def select(lock: dict, names: list[str]) -> list[dict]:
     comps = lock["components"]
@@ -50,11 +73,45 @@ def select(lock: dict, names: list[str]) -> list[dict]:
     by = {c["name"]: c for c in comps}
     missing = [n for n in names if n not in by]
     if missing:
-        raise SystemExit(f"component(s) outside the lock: {', '.join(missing)}")
-    return [c for c in comps if c["name"] in names]
+        raise SystemExit(f"component(s) not in the lock: {', '.join(missing)}")
+    return [c for c in comps if c["name"] in names]      # keep the lock order
+
+
+def stack_applied(repo: Path, stack: list[str]) -> dict[str, bool]:
+    """Which patches of the stack are in the clone's working tree. The stack is applied in order to a
+    temporary index starting from HEAD (stacked patches touch the same lines, so none can be checked
+    on its own), and the files of each patch must match the working tree."""
+    result = dict.fromkeys(stack, False)
+    index = repo / ".git" / "build-py-verify.index"
+    env = dict(os.environ, GIT_INDEX_FILE=str(index))
+    try:
+        if subprocess.run(["git", "-C", str(repo), "read-tree", "HEAD"], env=env,
+                          capture_output=True).returncode != 0:
+            return result
+        for p in stack:
+            if subprocess.run(["git", "-C", str(repo), "apply", "--cached", str(PATCHES / p)],
+                              env=env, capture_output=True).returncode != 0:
+                break
+            result[p] = True
+        for p in stack:
+            for f in patch_files(PATCHES / p) if result[p] else ():
+                want = subprocess.run(["git", "-C", str(repo), "ls-files", "-s", "--", f], env=env,
+                                      capture_output=True, text=True).stdout.split()
+                path = repo / f
+                have = subprocess.run(["git", "-C", str(repo), "hash-object", "--", f],
+                                      capture_output=True, text=True).stdout.strip() if path.is_file() else ""
+                if (want[1] if len(want) > 1 else "") != have:
+                    result[p] = False
+    finally:
+        index.unlink(missing_ok=True)
+    return result
+
 
 def patch_files(patch: Path) -> set[str]:
     return {line[6:].strip() for line in patch.read_text(errors="replace").splitlines() if line.startswith("+++ b/")}
+
+
+# ------------------------------------------------------------------ verify
 
 def check_installed(c: dict) -> tuple[bool, str]:
     chk = c.get("check") or {}
@@ -75,6 +132,7 @@ def check_installed(c: dict) -> tuple[bool, str]:
         return ok, f"{chk['path']} {'exists' if ok else 'does NOT exist'}"
     return True, "no check"
 
+
 def verify_one(c: dict) -> tuple[list[str], list[str], list[str]]:
     ok, warn, err = [], [], []
     if c.get("status") == "managed":
@@ -93,16 +151,15 @@ def verify_one(c: dict) -> tuple[list[str], list[str], list[str]]:
         else:
             head = git(repo, "rev-parse", "HEAD")
             (ok if head == c["commit"] else err).append(
-                f"clone at {head[:10]}" + ("" if head == c["commit"] else f" ≠ lock {c['commit'][:10]}"))
+                f"clone at {head[:10]}" + ("" if head == c["commit"] else f" != lock {c['commit'][:10]}"))
             changed = set(filter(None, git(repo, "diff", "--name-only", "HEAD").splitlines()))
             declared = set()
-            for p in c.get("patches", []):
-                if (PATCHES / p).is_file():
-                    declared |= patch_files(PATCHES / p)
-                    r = subprocess.run(["git", "-C", str(repo), "apply", "--check", "-R", str(PATCHES / p)],
-                                       capture_output=True, text=True)
-                    (ok if r.returncode == 0 else warn).append(
-                        f"patch {p} {'applied' if r.returncode == 0 else 'not applied'} in the clone")
+            stack = [p for p in c.get("patches", []) if (PATCHES / p).is_file()]
+            applied = stack_applied(repo, stack)
+            for p in stack:
+                declared |= patch_files(PATCHES / p)
+                (ok if applied[p] else warn).append(
+                    f"patch {p} {'applied' if applied[p] else 'not applied'} in the clone")
             loose = sorted(changed - declared)
             if loose:
                 err.append("local change WITHOUT a patch file: " + ", ".join(loose))
@@ -110,12 +167,13 @@ def verify_one(c: dict) -> tuple[list[str], list[str], list[str]]:
         f = BD / c["file"]
         if f.exists():
             digest = hashlib.sha256(f.read_bytes()).hexdigest()
-            (ok if digest == c["sha256"] else err).append(f"tarball sha256 {'matches' if digest == c['sha256'] else 'MISMATCH'}")
+            (ok if digest == c["sha256"] else err).append(f"tarball sha256 {'matches' if digest == c['sha256'] else 'DIFFERENT'}")
         else:
-            warn.append(f"missing tarball: the build downloads from {c['url']}")
+            warn.append(f"missing tarball: the build downloads it from {c['url']}")
     good, msg = check_installed(c)
     (ok if good else err).append("installed: " + msg)
     return ok, warn, err
+
 
 def cmd_verify(names: list[str], summary: bool) -> int:
     lock = load_lock()
@@ -135,8 +193,12 @@ def cmd_verify(names: list[str], summary: bool) -> int:
     print(f"{total['ok']} ok, {total['warn']} with warnings, {total['err']} with errors (lock {lock.get('updated', '?')})")
     return 1 if total["err"] else 0
 
+
+# ------------------------------------------------------------------ build
+
 def worktree_for(c: dict) -> Path:
     return WORKTREES / f"{c['name']}-{c.get('commit', c.get('sha256', 'x'))[:10]}"
+
 
 def prepare_source(c: dict) -> Path:
     wt = worktree_for(c)
@@ -149,7 +211,7 @@ def prepare_source(c: dict) -> Path:
         if wt.exists():
             sh(["git", "-C", wt, "checkout", "--quiet", "--detach", c["commit"]])
             sh(["git", "-C", wt, "reset", "--quiet", "--hard"])
-            sh(["git", "-C", wt, "clean", "-ffdxq"])
+            sh(["git", "-C", wt, "clean", "-ffdxq"])           # only inside .worktrees/
         else:
             WORKTREES.mkdir(exist_ok=True)
             sh(["git", "-C", repo, "worktree", "add", "--quiet", "--detach", wt, c["commit"]])
@@ -157,7 +219,7 @@ def prepare_source(c: dict) -> Path:
             sh(["git", "-C", wt, "submodule", "update", "--init", "--recursive", "--quiet"])
         for p in c.get("patches", []):
             sh(["git", "-C", wt, "apply", "--whitespace=nowarn", PATCHES / p])
-    else:
+    else:                                                       # tarball
         f = BD / c["file"]
         if not f.exists():
             sh(["curl", "-fsSL", "-o", f, c["url"]])
@@ -171,7 +233,9 @@ def prepare_source(c: dict) -> Path:
         (WORKTREES / c["tar_dir"]).rename(wt)
     return wt
 
+
 def steps(c: dict, wt: Path, jobs: int, destdir: str | None, install: bool) -> list[tuple[list, dict]]:
+    """List of (command, options); options: {'sudo': bool, 'env': {...}}."""
     b = wt / "_build"
     sudo = install and not destdir
     out: list[tuple[list, dict]] = []
@@ -196,6 +260,7 @@ def steps(c: dict, wt: Path, jobs: int, destdir: str | None, install: bool) -> l
         raise SystemExit(f"unknown build type: {c['build']}")
     return out
 
+
 def run_step(cmd: list, opt: dict, cwd: Path) -> None:
     env = dict(ENV, **opt.get("env", {}))
     full = list(map(str, cmd))
@@ -203,6 +268,7 @@ def run_step(cmd: list, opt: dict, cwd: Path) -> None:
         full = ["sudo", "-n", "--preserve-env=PKG_CONFIG_PATH,CMAKE_PREFIX_PATH,LD_LIBRARY_PATH,PATH,DESTDIR"] + full
     print("  $", " ".join(full), flush=True)
     subprocess.run(full, cwd=cwd, check=True, text=True, env=env, input=opt.get("stdin"))
+
 
 def cmd_plan(names: list[str]) -> int:
     for c in select(load_lock(), names):
@@ -217,11 +283,12 @@ def cmd_plan(names: list[str]) -> int:
             print("  " + ("sudo " if opt.get("sudo") else "") + " ".join(map(str, cmd)))
     return 0
 
+
 def cmd_build(names: list[str], install: bool, destdir: str | None, jobs: int) -> int:
     if not names:
-        raise SystemExit("say which components (the lock order is respected)")
+        raise SystemExit("name the components to build (the lock order is respected)")
     if install and destdir:
-        raise SystemExit("use --install OU --destdir")
+        raise SystemExit("use --install OR --destdir")
     lock = load_lock()
     todo = [c for c in select(lock, names) if c.get("status") not in ("managed", "cloned-only")]
     if install:
@@ -239,8 +306,9 @@ def cmd_build(names: list[str], install: bool, destdir: str | None, jobs: int) -
             ok, msg = check_installed(c)
             print(f"  check: {'ok' if ok else 'FAILED'}: {msg}")
     if install:
-        print("\nDone. To undo: featheryone-snapshot list and then restore-path <snapshot> /usr/local --yes")
+        print("\nDone. To undo: featheryone-snapshot list, then restore-path <snapshot> /usr/local --yes")
     return 0
+
 
 def cmd_lock_refresh(names: list[str]) -> int:
     lock = load_lock()
@@ -256,8 +324,9 @@ def cmd_lock_refresh(names: list[str]) -> int:
     from datetime import date
     lock["updated"] = date.today().isoformat()
     save_lock(lock)
-    print("remember to review args, patches and the 'check' of the changed components")
+    print("remember to review args, patches and the 'check' entry of the changed components")
     return 0
+
 
 def cmd_clean(names: list[str]) -> int:
     if not WORKTREES.exists():
@@ -279,9 +348,10 @@ def cmd_clean(names: list[str]) -> int:
             subprocess.run(["git", "-C", str(BD / c["dir"]), "worktree", "prune"], check=False)
     return 0
 
+
 def main() -> int:
     sys.stdout.reconfigure(line_buffering=True)
-    ap = argparse.ArgumentParser(prog="build.py", description=HELP_DESCRIPTION,
+    ap = argparse.ArgumentParser(prog="build.py", description=__doc__.split("\n\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     v = sub.add_parser("verify"); v.add_argument("names", nargs="*"); v.add_argument("--summary", action="store_true")
@@ -301,6 +371,7 @@ def main() -> int:
     if a.cmd == "clean":
         return cmd_clean(a.names)
     return cmd_lock_refresh(a.names)
+
 
 if __name__ == "__main__":
     raise SystemExit(main())

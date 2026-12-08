@@ -1,3 +1,4 @@
+"""featheryone-link: the PC service for FeatheryOne Mobile and the pairing tools."""
 from __future__ import annotations
 
 import argparse
@@ -35,16 +36,17 @@ from .status import StatusCollector
 from .tailscale import LocalAPI, LocalAPIError
 
 SOCKET_UNIT = Path.home() / ".config/systemd/user/featheryone-link.socket"
-DESCRIPTION = "featheryone-link: the PC service for FeatheryOne Mobile and the pairing tools."
-
 TOOLS = ("qs", "wpctl", "pactl", "busctl", "systemctl", "notify-send")
 
+# Where the Windows C: drive (dual boot) is mounted, with ntfs-3g.
 WINDOWS_MOUNT = "/mnt/windows"
+
 
 def build_app(paths: Paths, runner: Runner) -> App:
     identity = Identity(LocalAPI())
 
     def notify(title: str, body: str) -> None:
+        # Critical, with a 2 min timeout: the code must show up even with "do not disturb" on.
         runner.detach(["notify-send", "-a", "FeatheryOne", "-i", "smartphone", "-u", "critical",
                        "-t", str(CODE_TTL * 1000), title, body])
 
@@ -56,10 +58,13 @@ def build_app(paths: Paths, runner: Runner) -> App:
     thumbs = Thumbnails(runner, paths.cache / "thumbnails", paths.thumbnailer_dirs)
     config = load_link_config(paths.link_config)
     labels = config.get("track_labels") or DEFAULT_LABELS
+    # The Medal clips folder (the Windows one, on a disk Linux mounts); without the option, only GSR.
     medal = Path(config["medal_dir"]).expanduser() if config.get("medal_dir") else None
+    vaapi = find_vaapi()
     clips = Clips(paths.clips, runner, thumbs, paths.cache / "featheryone-link/clips.json", labels,
                   medal=medal, medal_labels=config.get("medal_track_labels") or (),
-                  frames_dir=paths.cache / "featheryone-link/frames")
+                  frames_dir=paths.cache / "featheryone-link/frames",
+                  exports_dir=paths.cache / "featheryone-link/exports", vaapi=vaapi)
     status = StatusCollector(paths=paths, runner=runner, identity=identity, desktop=desktop, audio=audio,
                              replay=replay, theme=theme, cpu=CpuMeter(paths.proc), power=power)
     services = Services(status=status, desktop=desktop, audio=audio, replay=replay, theme=theme,
@@ -69,10 +74,11 @@ def build_app(paths: Paths, runner: Runner) -> App:
                         system=SystemInfo(runner, paths.feathery, desktop, updates_file=paths.updates,
                                           pending_file=paths.desktop_pending),
                         wallpapers=Wallpapers(runner, paths.home / ".local/share/waywallen/waywallen-v2.db", thumbs),
-                        editor=ClipEditor(clips, runner, paths.runtime / "edits", vaapi=find_vaapi()))
+                        editor=ClipEditor(clips, runner, paths.runtime / "edits", vaapi=vaapi))
     return App(identity=identity, store=DeviceStore(paths.devices), limiter=RateLimiter(),
                pairing=Pairing(notify, paths.pairing_code), notify=notify, services=services,
                link_config=lambda: load_link_config(paths.link_config))
+
 
 def cmd_serve(args) -> int:
     listeners = open_listeners(args.listen) if args.listen else systemd_listeners()
@@ -81,6 +87,7 @@ def cmd_serve(args) -> int:
         return 2
     paths = Paths.default(args.state_dir)
     app = build_app(paths, Runner(child_env(paths.home)))
+    # SIGTERM becomes SystemExit, and the finally block records when each device was last seen.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     try:
         Server(app, listeners, idle_timeout=args.idle).serve()
@@ -88,11 +95,13 @@ def cmd_serve(args) -> int:
         app.close()
     return 0
 
+
 def cmd_pair(args) -> int:
     code = create_cli_code(Paths.default(args.state_dir).pairing_code)
     print(f"Pairing code: {code}")
     print(f"Valid for {CODE_TTL // 60} minutes. In the app, tap Pair and enter the code.")
     return 0
+
 
 def cmd_devices(args) -> int:
     devices = DeviceStore(Paths.default(args.state_dir).devices).list()
@@ -100,8 +109,9 @@ def cmd_devices(args) -> int:
         print("No paired devices.")
     for d in devices:
         print(f"{d.id}  {d.name}  (node {d.node_name})  scopes: {', '.join(d.scopes)}  "
-              f"paired {d.created}  last seen {d.last_seen or 'never'}")
+              f"paired on {d.created}  last seen {d.last_seen or 'never'}")
     return 0
+
 
 def cmd_revoke(args) -> int:
     device = DeviceStore(Paths.default(args.state_dir).devices).revoke(args.id)
@@ -111,6 +121,7 @@ def cmd_revoke(args) -> int:
     print(f"Revoked: {device.name} ({device.id}). Its token is no longer valid.")
     export_for_windows(args, quiet=True)
     return 0
+
 
 def cmd_auto_pair(args) -> int:
     path = Paths.default(args.state_dir).link_config
@@ -122,7 +133,10 @@ def cmd_auto_pair(args) -> int:
     print(f"Auto-pair: {'on' if config['auto_pair'] else 'off'} (systems: {systems}).")
     return 0
 
+
 def file_roots(paths: Paths, status: StatusCollector) -> list[tuple[str, str, str, bool]]:
+    """File roots besides the home: the backup HDD and the other volumes mounted by the user
+    (writable) and the Windows C: drive, read-only in the app."""
     mounted = system.mount_points(paths.proc)
     roots = [(vid, label, path, True) for vid, label, path in
              system.volumes(mounted, backup=status.backup_mount(), media_root=str(paths.media_root))
@@ -131,7 +145,9 @@ def file_roots(paths: Paths, status: StatusCollector) -> list[tuple[str, str, st
         roots.append(("windows", "Windows (C:)", WINDOWS_MOUNT, False))
     return roots
 
+
 def cmd_scopes(args) -> int:
+    """Show or change the scopes of a device: +files.read adds one, -power removes one."""
     from .app import SCOPES
     store = DeviceStore(Paths.default(args.state_dir).devices)
     device = next((d for d in store.list() if d.id == args.id), None)
@@ -154,12 +170,13 @@ def cmd_scopes(args) -> int:
     print(f"{device.name} ({device.id}): {', '.join(scopes)}")
     return 0
 
+
 def export_for_windows(args, *, quiet: bool = False) -> int:
     paths = Paths.default(args.state_dir)
     config = load_link_config(paths.link_config)
     try:
         host = next((n for n in Identity(LocalAPI()).host_names() if "." not in n and ":" not in n), "")
-    except ApiError:
+    except ApiError:  # Tailscale being down must not block the export
         print("Tailscale did not respond; the Linux host name will be left blank.", file=sys.stderr)
         host = ""
     target = windows_export(DeviceStore(paths.devices), config, host)
@@ -171,8 +188,10 @@ def export_for_windows(args, *, quiet: bool = False) -> int:
         print(f"Devices exported to {target}.")
     return 0
 
+
 def cmd_windows_export(args) -> int:
     return export_for_windows(args)
+
 
 def cmd_switch_windows(args) -> int:
     export_for_windows(args, quiet=True)
@@ -184,12 +203,14 @@ def cmd_switch_windows(args) -> int:
 
     return 0 if switch_windows(runner, paths.home / ".local/bin", notify) else 1
 
+
 def socket_addresses(unit_text: str) -> set[str]:
     found = set()
     for value in re.findall(r"^ListenStream=(.+)$", unit_text, re.M):
         host = value.strip().rpartition(":")[0]
         found.add(host.strip("[]"))
     return found
+
 
 def cmd_check(args) -> int:
     paths = Paths.default(args.state_dir)
@@ -229,8 +250,9 @@ def cmd_check(args) -> int:
     print(f"      {count} paired device(s)")
     return 1 if problems else 0
 
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="featheryone-link", description=DESCRIPTION)
+    parser = argparse.ArgumentParser(prog="featheryone-link", description=__doc__)
     parser.add_argument("--state-dir", type=Path, help="folder for paired devices (tests)")
     sub = parser.add_subparsers(dest="command", required=True)
     serve = sub.add_parser("serve", help="serve the app (normally started by systemd)")

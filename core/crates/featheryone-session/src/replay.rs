@@ -1,11 +1,27 @@
+//! GPU Screen Recorder replay, keeping the contract of the original scripts: `replay_args`
+//! builds the arguments that `gsr-replay` hands to the recorder from `replay.conf`, `run`
+//! replaces the process with the recorder (the script's `exec`) and `saved` moves the saved
+//! clip into the game's folder and shows an on-screen notice in the theme's accent colour.
+
 use std::fs;
 use std::io;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// The accent colour when current.conf does not provide one.
 const DEFAULT_COLOR: &str = "9dcfda";
 
+/// The name of the hook the recorder runs after saving (`-sc`).
+pub const SAVED_HOOK: &str = "gsr-replay-saved";
+
+/// The recorder resolves the hook path with `realpath` before running it, so the
+/// `gsr-replay-saved` link arrives as `featheryd` in argv[0]. This variable, set in the
+/// recorder's environment and inherited by the hook, tells the single binary what it is.
+pub const HOOK_ENV: &str = "FEATHERYONE_HOOK";
+
+/// The replay configuration, with the fields the script reads from replay.conf, values kept as
+/// text (the recorder receives what is written).
 #[derive(Debug)]
 pub struct ReplayConf {
     pub monitor: String,
@@ -29,6 +45,10 @@ impl ReplayConf {
         Self::parse(&text, home)
     }
 
+    /// The syntax bash's `source` accepts in the current conf: comments (a whole line or a
+    /// trailing one after the value), `KEY=value`, `KEY=(item item)` lists that can span
+    /// several lines, single or double quotes, `$HOME` expanded in any value that is not in
+    /// single quotes, and unknown keys ignored.
     pub fn parse(text: &str, home: &Path) -> Result<Self, ReplayError> {
         let mut monitor = None;
         let mut seconds_buffer = None;
@@ -39,7 +59,7 @@ impl ReplayConf {
         let mut discord_apps = None;
         let mut spotify_apps = None;
         let mut other_apps = None;
-
+        // The script declares the empty list before the source: absent from the conf, it stays empty.
         let mut excluded_apps = Vec::new();
 
         let mut lines = text.split('\n').enumerate();
@@ -81,7 +101,7 @@ impl ReplayConf {
                 "CODEC" => codec = Some(value),
                 "BITRATE_KBPS" => bitrate_kbps = Some(value),
                 "OUTPUT_DIR" => output_dir = Some(PathBuf::from(value)),
-
+                // A string in place of a list counts as a single item in "${key[@]}", like in bash.
                 "DISCORD_APPS" => discord_apps = Some(vec![value]),
                 "SPOTIFY_APPS" => spotify_apps = Some(vec![value]),
                 "OTHER_APPS" => other_apps = Some(vec![value]),
@@ -89,7 +109,8 @@ impl ReplayConf {
                 _ => {}
             }
         }
-
+        // The order is that of the script's first references: set -u complains about
+        // OUTPUT_DIR before MONITOR.
         Ok(ReplayConf {
             output_dir: output_dir.ok_or(ReplayError::Missing("OUTPUT_DIR"))?,
             monitor: monitor.ok_or(ReplayError::Missing("MONITOR"))?,
@@ -105,6 +126,8 @@ impl ReplayConf {
     }
 }
 
+/// The outside paths: the home directory, the program that resolves a monitor role into a
+/// connector (`hypr-monitor`) and the on-screen notice (`gsr-notify`).
 pub struct ReplayEnv {
     pub home: PathBuf,
     pub monitor_lookup: PathBuf,
@@ -115,7 +138,7 @@ pub struct ReplayEnv {
 pub enum ReplayError {
     #[error("{path}: {cause}")]
     Io { path: PathBuf, cause: io::Error },
-    #[error("no {0} in replay.conf")]
+    #[error("{0} missing from replay.conf")]
     Missing(&'static str),
     #[error("replay.conf:{line}: {message}")]
     Syntax { line: usize, message: &'static str },
@@ -123,6 +146,9 @@ pub enum ReplayError {
     Program { program: String, cause: io::Error },
 }
 
+/// The exact arguments `gsr-replay` hands to `gpu-screen-recorder`: window, container,
+/// encoding, audio tracks in the script's order (the game track is everything that is not in
+/// the lists, hence the inverted prefix), the saved-clip hook and the output folder.
 pub fn replay_args(conf: &ReplayConf, env: &ReplayEnv) -> Result<Vec<String>, ReplayError> {
     let monitor = match conf.monitor.as_str() {
         "main" | "top" => resolve_monitor(&env.monitor_lookup, &conf.monitor)?,
@@ -171,7 +197,8 @@ pub fn replay_args(conf: &ReplayConf, env: &ReplayEnv) -> Result<Vec<String>, Re
         "opus".into(),
         "-sc".into(),
         env.home
-            .join(".local/bin/gsr-replay-saved")
+            .join(".local/bin")
+            .join(SAVED_HOOK)
             .display()
             .to_string(),
         "-o".into(),
@@ -179,25 +206,35 @@ pub fn replay_args(conf: &ReplayConf, env: &ReplayEnv) -> Result<Vec<String>, Re
     ])
 }
 
+/// Creates the output folder and replaces this process with the recorder using the usual
+/// arguments, like the script's `exec`: it only returns on failure.
 pub fn run(conf: &ReplayConf, env: &ReplayEnv) -> Result<(), ReplayError> {
     fs::create_dir_all(&conf.output_dir).map_err(|cause| ReplayError::Io {
         path: conf.output_dir.clone(),
         cause,
     })?;
     let args = replay_args(conf, env)?;
-
+    // Bash's exec searches PATH and passes the absolute path as argv[0].
     let program = featheryone::launch_env::find_in_path(Path::new("gpu-screen-recorder"))
         .ok_or_else(|| ReplayError::Program {
             program: "gpu-screen-recorder".to_string(),
-            cause: io::Error::other("not in PATH"),
+            cause: io::Error::other("not found in PATH"),
         })?;
-    let cause = Command::new(&program).arg0(&program).args(&args).exec();
+    let cause = Command::new(&program)
+        .arg0(&program)
+        .args(&args)
+        .env(HOOK_ENV, SAVED_HOOK)
+        .exec();
     Err(ReplayError::Program {
         program: program.display().to_string(),
         cause,
     })
 }
 
+/// What `gsr-replay-saved` does after the recorder has saved a clip: only a replay saved to
+/// disk is touched, moving into the folder named after the game with the same file name, and
+/// the notice appears on screen in the accent colour. A regular recording or a missing file
+/// touches nothing; without current.conf the notice uses the default colour.
 pub fn saved(
     clip: &Path,
     kind: &str,
@@ -209,7 +246,7 @@ pub fn saved(
         return Ok(());
     }
     let name = game_name(window);
-
+    // The destination is the clip's folder plus the game name, like the script's dirname.
     let folder = match clip.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(&name),
         _ => Path::new(".").join(&name),
@@ -230,14 +267,18 @@ pub fn saved(
         cause,
     })?;
 
+    // Without the theme, the default colour is used so the saved clip is still announced.
     let accent = primary_color(scheme_conf).unwrap_or_else(|_| DEFAULT_COLOR.to_string());
-
+    // A failing monitor role breaks nothing here: the substitution becomes an empty string
+    // among the arguments and the script carries on.
     let monitor = resolve_monitor(&env.monitor_lookup, "main").unwrap_or_default();
-
+    // The notice runs in the background with its output discarded; a missing gsr-notify is
+    // silent, since the script does not wait for the child and never sees the failure.
     let _ = notify_osd(&env.gsr_notify, &accent, &name, &monitor);
     Ok(())
 }
 
+/// The recorder's on-screen notice, with the text and colours the script passes.
 fn notify_osd(gsr_notify: &Path, accent: &str, name: &str, monitor: &str) -> io::Result<()> {
     let text = format!("Clip saved \u{2014} {name}");
     let spawned = Command::new(gsr_notify)
@@ -267,12 +308,14 @@ fn notify_osd(gsr_notify: &Path, accent: &str, name: &str, monitor: &str) -> io:
     }
 }
 
+/// The game's folder name: the focused window's title (or class), sanitised like the script's
+/// Python. With no window, broken JSON or a non-text field, "Desktop".
 pub fn game_name(window: &str) -> String {
     let raw = serde_json::from_str::<serde_json::Value>(window)
         .ok()
         .and_then(|value| match value.get("title").filter(|v| truthy(v)) {
             Some(serde_json::Value::String(title)) => Some(title.clone()),
-
+            // A truthy non-text field makes the script's Python crash: no output.
             Some(_) => None,
             None => match value.get("class").filter(|v| truthy(v)) {
                 Some(serde_json::Value::String(class)) => Some(class.clone()),
@@ -289,6 +332,7 @@ pub fn game_name(window: &str) -> String {
     }
 }
 
+/// What Python considers truthy in a JSON field: empty and zero are not.
 fn truthy(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Null => false,
@@ -300,6 +344,9 @@ fn truthy(value: &serde_json::Value) -> bool {
     }
 }
 
+/// The script's Python sanitisation: strips invisible characters (categories Cf and Cc, such
+/// as the zero-width ones that garble the ARC Raiders title), collapses whitespace, removes
+/// characters that cannot be in a folder name, cuts to 60 and trims the ends.
 fn sanitize(raw: &str) -> String {
     let no_invisible: String = raw
         .trim_matches(is_python_space)
@@ -328,6 +375,7 @@ fn sanitize(raw: &str) -> String {
         .to_string()
 }
 
+/// The set that Python's `str.isspace()` considers whitespace.
 fn is_python_space(c: char) -> bool {
     matches!(
         c,
@@ -346,6 +394,7 @@ fn is_python_space(c: char) -> bool {
     )
 }
 
+/// The format characters, category Cf in Python's unicodedata.
 fn is_format_char(c: char) -> bool {
     matches!(
         c,
@@ -372,6 +421,11 @@ fn is_format_char(c: char) -> bool {
     )
 }
 
+/// The theme's accent colour, read like the script's sed: the exact line "$primary = rrggbb";
+/// a readable file with no match falls back to the default colour, and more than one matching
+/// line becomes both joined by a newline, the way command substitution does it. A missing
+/// file is an error: sed exits with 2 and the script's set -e dies there, with the clip
+/// already moved.
 pub fn primary_color(scheme_conf: &Path) -> Result<String, ReplayError> {
     let text = fs::read_to_string(scheme_conf).map_err(|cause| ReplayError::Io {
         path: scheme_conf.to_path_buf(),
@@ -389,6 +443,9 @@ pub fn primary_color(scheme_conf: &Path) -> Result<String, ReplayError> {
     }
 }
 
+/// The monitor role becomes a connector through the resolver program, the way the script calls
+/// `hypr-monitor`; the output loses its trailing newlines, like command substitution. The
+/// script dies when the program fails (set -e), so here it is an error.
 fn resolve_monitor(program: &Path, role: &str) -> Result<String, ReplayError> {
     let output =
         Command::new(program)
@@ -402,7 +459,7 @@ fn resolve_monitor(program: &Path, role: &str) -> Result<String, ReplayError> {
         return Err(ReplayError::Program {
             program: program.display().to_string(),
             cause: io::Error::other(format!(
-                "could not resolve the {role} role (exit {})",
+                "could not resolve role {role} (exit code {})",
                 output.status.code().unwrap_or(-1)
             )),
         });
@@ -412,6 +469,8 @@ fn resolve_monitor(program: &Path, role: &str) -> Result<String, ReplayError> {
         .to_string())
 }
 
+/// The track the script's join_apps builds: "prefix:name" entries joined with "|"; an empty
+/// list gives an empty string.
 fn join_apps(prefix: &str, names: impl IntoIterator<Item = impl AsRef<str>>) -> String {
     let mut out = String::new();
     for name in names {
@@ -425,6 +484,7 @@ fn join_apps(prefix: &str, names: impl IntoIterator<Item = impl AsRef<str>>) -> 
     out
 }
 
+/// A variable name bash accepts: a letter or "_" first, then letters, digits or "_".
 fn valid_key(key: &str) -> bool {
     let mut chars = key.chars();
     match chars.next() {
@@ -434,6 +494,8 @@ fn valid_key(key: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// A scalar value: in double quotes ($HOME is expanded), single quotes (literal), or bare up to
+/// the first space. Also returns the rest of the line.
 fn parse_value<'a>(
     rest: &'a str,
     home: &Path,
@@ -457,12 +519,15 @@ fn parse_value<'a>(
     Ok((expand_home(&rest[..end], home, number)?, &rest[end..]))
 }
 
+/// The `KEY=(...)` list: quoted or bare items, which may span several lines up to the
+/// matching close parenthesis, like OTHER_APPS in the current conf.
 fn parse_list(
     rest: &str,
     lines: &mut std::iter::Enumerate<std::str::Split<'_, char>>,
     number: usize,
     home: &Path,
 ) -> Result<Vec<String>, ReplayError> {
+    // The caller has already checked the open parenthesis; what comes in here is the content.
     let mut buffer = String::from(rest.strip_prefix('(').unwrap_or(rest));
     loop {
         if let Some(end) = find_close_paren(&buffer) {
@@ -481,6 +546,7 @@ fn parse_list(
     }
 }
 
+/// The position of the close parenthesis that matches the outer one, outside quotes.
 fn find_close_paren(text: &str) -> Option<usize> {
     let mut depth = 1usize;
     let mut double_quotes = false;
@@ -502,6 +568,8 @@ fn find_close_paren(text: &str) -> Option<usize> {
     None
 }
 
+/// The list items: in double quotes ($HOME is expanded), single quotes (literal) or bare up to
+/// the next space.
 fn parse_items(text: &str, home: &Path, number: usize) -> Result<Vec<String>, ReplayError> {
     let mut items = Vec::new();
     let mut rest = text;
@@ -534,6 +602,7 @@ fn parse_items(text: &str, home: &Path, number: usize) -> Result<Vec<String>, Re
     }
 }
 
+/// What is left of the line after the value: nothing or a trailing comment, as in bash.
 fn check_trailing(rest: &str, number: usize) -> Result<(), ReplayError> {
     let trailing = rest.trim_matches([' ', '\t']);
     if trailing.is_empty() || trailing.starts_with('#') {
@@ -541,16 +610,18 @@ fn check_trailing(rest: &str, number: usize) -> Result<(), ReplayError> {
     } else {
         Err(ReplayError::Syntax {
             line: number,
-            message: "trailing garbage after the value",
+            message: "unexpected text after the value",
         })
     }
 }
 
+/// Expands `$HOME` wherever it appears; any other dollar sign is rejected, just as the
+/// script's set -u would reject a variable that does not exist. Backslashes are not supported.
 fn expand_home(value: &str, home: &Path, number: usize) -> Result<String, ReplayError> {
     if value.contains('\\') {
         return Err(ReplayError::Syntax {
             line: number,
-            message: "backslash is not supported",
+            message: "backslashes are not supported",
         });
     }
     let Some(dollar) = value.find('$') else {

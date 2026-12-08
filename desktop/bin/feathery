@@ -1,4 +1,31 @@
 #!/usr/bin/env python3
+"""feathery: versioned mirror, backups and settings for FeatheryOne.
+
+The installed system is the source of truth. The repository has two parts:
+  private/  mirror of the system files (capture.list), manifests and backup lists.
+            Kept out of the public git and versioned locally only.
+  src/      exported copy of FeatheryOne's own tools (export.list), with no personal data.
+`backup` packs the whole repository plus the files in private/backup-private.list into a .tar.zst,
+sends it to the external disk and to the server, and verifies the sha256 on both. This machine's
+paths and destinations live in ~/.config/featheryone/local.json.
+
+This program never runs git add, commit or push.
+
+Commands:
+  status                     summary: snapshots, backups, mirror, git, auto-update, build
+  capture [--dry-run]        update the mirror, the manifests and the exported src/
+  drift                      what changed on the system since the last capture (= capture --dry-run)
+  backup [--only disco|servidor]   capture + .tar.zst to the destinations (sha256 verified)
+  auto                       called by the timer: runs the backup that is due; waits while a game is running
+  restore PATH... [--yes]    put files from the mirror back on the system (without --yes: only shows the diff)
+  publish-check [--staged]   look for personal data and forbidden terms in what would go to the public git
+  snapshot ARGS...           shortcut for /usr/local/bin/featheryone-snapshot
+  home-backup [--only disco|servidor]   back up the home data with restic
+  home-snapshots             list the restic snapshots in both repositories
+  palette preview|apply [key=value ...]   colour preview (JSON, nothing applied) / save and apply in one go
+  settings [get [KEY] | set KEY VALUE [--no-apply] | reset KEY | schema]
+                             FeatheryOne settings (~/.config/featheryone/settings.json)
+"""
 from __future__ import annotations
 
 import argparse
@@ -19,30 +46,16 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-HELP_DESCRIPTION = "feathery: versioned mirror, backups and settings for FeatheryOne."
-HELP_COMMANDS = """
-  status                     summary: snapshots, backups, mirror, git, auto-update, build
-  capture [--dry-run]        update the mirror and the manifests
-  drift                      what changed on the system since the last capture (= capture --dry-run)
-  backup [--only disco|servidor]   capture + .tar.zst to the destinations (sha256 verified)
-  auto                       run by the timer: does any overdue backup; waits if a game is running
-  restore PATH… [--yes]      put mirror files back on the system (without --yes: shows the diff only)
-  snapshot ARGS…             shortcut to /usr/local/bin/featheryone-snapshot
-  home-backup [--only disco|servidor]   back up home data with restic
-  home-snapshots             list the restic snapshots in both repositories
-  palette preview|apply [key=value …]   colour preview (JSON, nothing applied) / save and apply at once
-  settings [get [KEY] | set KEY VALUE [--no-apply] | reset KEY | schema]
-                             FeatheryOne settings (~/.config/featheryone/settings.json)
-"""
-
 HOME = Path.home()
-REPO = Path(os.environ.get("FEATHERYONE_REPO", HOME / ".local/share/featheryone/system"))
+REPO = Path(os.environ.get("FEATHERYONE_REPO", HOME / "Documents/FeatheryOne"))
 PRIVATE = REPO / "private"
 MIRROR = PRIVATE / "mirror"
 MANIFESTS = PRIVATE / "manifests"
 META = MIRROR / "system.meta.json"
+SRC = REPO / "src"
 CONF = HOME / ".config/featheryone"
 STATE = HOME / ".local/state/featheryone"
+
 
 def _local() -> dict:
     try:
@@ -50,20 +63,22 @@ def _local() -> dict:
     except (OSError, ValueError):
         return {}
 
-LOCAL = _local()
+
+LOCAL = _local()                       # this machine's paths and destinations (private file)
 HDD = Path(LOCAL.get("disk_mount") or "/no-disk-configured")
 HDD_DIR = HDD / "Backups/FeatheryOne"
 SERVER = LOCAL.get("server") or ""
 SERVER_HOME = LOCAL.get("server_home") or ""
 SERVER_DIR = "backups/featheryone"
-KEEP = 30
-DUE_SECONDS = 23 * 3600
-STALE_SECONDS = 72 * 3600
+KEEP = 30                     # archives kept at each destination
+DUE_SECONDS = 23 * 3600       # one backup a day per destination
+STALE_SECONDS = 72 * 3600     # no good backup for 3 days: notify
 MAX_BYTES = 1 << 20
 SNAPSHOT_TOOL = "/usr/local/bin/featheryone-snapshot"
-LOCK = STATE / "backup.lock"
-BUILD_TOOL = REPO / "build" / "build.py"
+LOCK = STATE / "backup.lock"          # one backup at a time (timer vs. manual command)
+BUILD_TOOL = HOME / "src/hyprland-build/build.py"
 
+# Always kept out of the mirror (junk, local backups, signing keys, packaged binaries).
 GLOBAL_EXCLUDES = ("*.bak-*", "*.bak", "*.save", "*.save.*", "*~", "*.tmp", "*/__pycache__/*",
                    "*.pyc", "*/.git/*", "*.keystore", "*.jks", "*.apk")
 
@@ -71,7 +86,7 @@ SECRET_RULES = [
     ("private key", re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
     ("GitHub token", re.compile(rb"\b(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})")),
     ("sk- API key", re.compile(rb"\bsk-(ant-)?[A-Za-z0-9_-]{24,}")),
-    ("Google API key", re.compile(rb"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("Google key", re.compile(rb"\bAIza[0-9A-Za-z_-]{35}\b")),
     ("Slack token", re.compile(rb"\bxox[abprs]-[A-Za-z0-9-]{10,}")),
     ("Discord token", re.compile(rb"\b[MNO][A-Za-z\d_-]{23,25}\.[A-Za-z\d_-]{6}\.[A-Za-z\d_-]{27,}")),
     ("AWS key", re.compile(rb"\bAKIA[0-9A-Z]{16}\b")),
@@ -79,14 +94,19 @@ SECRET_RULES = [
         rb"(?i)[\w-]*(password|passwd|senha|secret|api[_-]?key|access[_-]?token|auth[_-]?token)\b[\"']?\s*[:=]\s*[\"'][^\"'\s$({]{8,}[\"']")),
 ]
 
+
+# ---------------------------------------------------------------- utilities
+
 def now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
+
 
 def epoch(iso: str | None) -> float:
     try:
         return datetime.fromisoformat(iso).timestamp() if iso else 0.0
     except ValueError:
         return 0.0
+
 
 def age(iso: str | None) -> str:
     if not iso:
@@ -98,11 +118,13 @@ def age(iso: str | None) -> str:
         return f"{s / 3600:.1f} h ago"
     return f"{s / 86400:.1f} days ago"
 
+
 def load_json(p: Path, default):
     try:
         return json.loads(p.read_text())
     except (OSError, ValueError):
         return default
+
 
 def save_json(p: Path, data) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -110,16 +132,20 @@ def save_json(p: Path, data) -> None:
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
     tmp.replace(p)
 
+
 def run(cmd, timeout=60, **kw) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kw)
 
+
 def under_home(p: str) -> bool:
     return p == str(HOME) or p.startswith(str(HOME) + "/")
+
 
 def mirror_path(p: str) -> Path:
     if under_home(p):
         return MIRROR / "home" / os.path.relpath(p, HOME)
     return MIRROR / "system" / p.lstrip("/")
+
 
 def real_path(m: Path) -> str:
     rel = m.relative_to(MIRROR)
@@ -127,16 +153,22 @@ def real_path(m: Path) -> str:
         return str(HOME.joinpath(*rel.parts[1:]))
     if rel.parts[0] == "system":
         return "/" + "/".join(rel.parts[1:])
-    raise ValueError(f"{m} does not map to a system path")
+    raise ValueError(f"{m} does not correspond to a system path")
+
 
 def notify(level: str, title: str, body: str) -> None:
+    """Notify through featheryone-notify, which picks urgency and icon from the level and holds
+    informational messages while a game is running."""
     subprocess.run([str(HOME / ".local/bin/featheryone-notify"), level, title, body, "--app", "FeatheryOne",
                     "--icon", "featheryone"], capture_output=True, timeout=10)
 
+
+# ---------------------------------------------------------------- lists
+
 def parse_list(path: Path):
+    """Lines: path/glob (~/ = home), `!glob` excludes, `@gitlocal REPO NAME`, `#` comments.
+    Suffix ` +binary`: accept small binaries for that glob (sounds, icons)."""
     includes, excludes, gitlocal, binary_ok = [], [], [], []
-    if not path.exists():
-        return includes, excludes, gitlocal, binary_ok
     for raw in path.read_text().splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
@@ -153,8 +185,10 @@ def parse_list(path: Path):
             includes.append(os.path.expanduser(line))
     return includes, excludes, gitlocal, binary_ok
 
+
 def sudo_ok(*args: str) -> bool:
     return subprocess.run(["sudo", "-n", *args], capture_output=True).returncode == 0
+
 
 def expand(includes, excludes, global_excludes=GLOBAL_EXCLUDES) -> list[str]:
     found: dict[str, None] = {}
@@ -173,6 +207,9 @@ def expand(includes, excludes, global_excludes=GLOBAL_EXCLUDES) -> list[str]:
             found[m] = None
     return sorted(found)
 
+
+# ---------------------------------------------------------------- safe reading
+
 def read_bytes(p: str) -> bytes:
     try:
         with open(p, "rb") as f:
@@ -182,6 +219,7 @@ def read_bytes(p: str) -> bytes:
         if r.returncode:
             raise PermissionError(f"no access to {p} (not even with sudo -n)")
         return r.stdout[:MAX_BYTES + 1]
+
 
 def stat_meta(p: str) -> dict:
     try:
@@ -194,11 +232,25 @@ def stat_meta(p: str) -> dict:
         mode, owner, group = r.stdout.split()
         return {"mode": oct(int(mode, 8)), "owner": owner, "group": group}
 
+
+def literal_rules() -> list[tuple[str, re.Pattern]]:
+    rules = []
+    f = CONF / "secret-patterns"
+    if f.exists():
+        for line in f.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                rules.append(("sensitive value from secret-patterns",
+                              re.compile(rb"(?<![\w@])" + re.escape(line.encode()) + rb"(?![\w@])")))
+    return rules
+
+
 def allowed_paths() -> set[str]:
     f = CONF / "secret-allow"
     if not f.exists():
         return set()
     return {os.path.expanduser(l.strip()) for l in f.read_text().splitlines() if l.strip() and not l.startswith("#")}
+
 
 def secret_hit(data: bytes, rules) -> str | None:
     for name, rx in rules:
@@ -208,7 +260,11 @@ def secret_hit(data: bytes, rules) -> str | None:
             return f"{name} (line {line})"
     return None
 
+
+# ---------------------------------------------------------------- capture
+
 def export_gitlocal(repo: str, name: str, wanted: set, report: dict, dry: bool, rules) -> None:
+    """Local patch of an upstream clone: BASE.txt + local.diff + a copy of the untracked files."""
     out = MIRROR / "patches" / name
     if not Path(repo, ".git").exists():
         report["errors"].append(f"@gitlocal {repo}: not a git repository")
@@ -223,7 +279,7 @@ def export_gitlocal(repo: str, name: str, wanted: set, report: dict, dry: bool, 
     for rel in filter(None, untracked):
         data = read_bytes(os.path.join(repo, rel))
         if len(data) > MAX_BYTES or b"\0" in data[:8192] or secret_hit(data, rules):
-            report["skipped"].append(f"{repo}/{rel}: skipped (binary, large or possible secret)")
+            report["skipped"].append(f"{repo}/{rel}: ignored (binary, large or possible secret)")
             continue
         files[out / "untracked" / rel] = data
     for dest, data in files.items():
@@ -234,9 +290,10 @@ def export_gitlocal(repo: str, name: str, wanted: set, report: dict, dry: bool, 
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(data)
 
+
 def capture(dry: bool = False, quiet: bool = False) -> dict:
-    includes, excludes, gitlocal, binary_ok = parse_list(CONF / "capture.list")
-    rules = SECRET_RULES
+    includes, excludes, gitlocal, binary_ok = parse_list(PRIVATE / "capture.list")
+    rules = SECRET_RULES + literal_rules()
     allow = allowed_paths()
     report = {"written": [], "unchanged": 0, "skipped": [], "removed": [], "errors": []}
     wanted: set[Path] = set()
@@ -266,7 +323,7 @@ def capture(dry: bool = False, quiet: bool = False) -> dict:
                 continue
             hit = None if p in allow else secret_hit(data, rules)
             if hit:
-                report["skipped"].append(f"{p}: POSSIBLE SECRET: {hit} (review; allow in ~/.config/featheryone/secret-allow)")
+                report["skipped"].append(f"{p}: POSSIBLE SECRET: {hit} (review it; allow it in ~/.config/featheryone/secret-allow)")
                 continue
             info = stat_meta(p)
             if not under_home(p):
@@ -284,12 +341,12 @@ def capture(dry: bool = False, quiet: bool = False) -> dict:
                     dest.unlink()
                 dest.write_bytes(data)
                 dest.chmod(0o755 if executable else 0o644)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 (one bad file must not bring down the whole capture)
             report["errors"].append(f"{p}: {e}")
     for repo, name in gitlocal:
         try:
             export_gitlocal(repo, name, wanted, report, dry, rules)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             report["errors"].append(f"@gitlocal {repo}: {e}")
     wanted.add(META)
     meta_text = json.dumps(meta, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
@@ -298,8 +355,9 @@ def capture(dry: bool = False, quiet: bool = False) -> dict:
         if not dry:
             META.parent.mkdir(parents=True, exist_ok=True)
             META.write_text(meta_text)
+    # Pruning: only when the read was clean (a sudo error must not delete the good copy).
     if report["errors"]:
-        report["skipped"].append("mirror pruning deferred: read errors")
+        report["skipped"].append("mirror pruning postponed: there were read errors")
     elif MIRROR.exists():
         for f in sorted(MIRROR.rglob("*"), reverse=True):
             if (f.is_file() or f.is_symlink()) and f not in wanted:
@@ -308,6 +366,7 @@ def capture(dry: bool = False, quiet: bool = False) -> dict:
                     f.unlink()
             elif f.is_dir() and not dry and not any(f.iterdir()):
                 f.rmdir()
+    export_public(report, dry)
     if not dry:
         manifests(report)
         save_json(STATE / "capture.json", {"time": now_iso(), "written": len(report["written"]),
@@ -317,10 +376,11 @@ def capture(dry: bool = False, quiet: bool = False) -> dict:
         print_report(report, dry)
     return report
 
+
 def print_report(r: dict, dry: bool) -> None:
-    verb = "would update" if dry else "updated"
+    verb = "would change" if dry else "updated"
     print(f"mirror: {len(r['written'])} {verb}, {r['unchanged']} unchanged, "
-          f"{len(r['removed'])} {'would remove' if dry else 'removed'}, {len(r['skipped'])} skipped, {len(r['errors'])} error(s)")
+          f"{len(r['removed'])} {'would be removed' if dry else 'removed'}, {len(r['skipped'])} ignored, {len(r['errors'])} error(s)")
     for k, label in (("written", "+"), ("removed", "-")):
         for x in r[k][:80]:
             print(f"  {label} {x}")
@@ -329,9 +389,129 @@ def print_report(r: dict, dry: bool) -> None:
     for x in r["errors"]:
         print(f"  ERROR {x}")
 
+
+# ---------------------------------------------------------------- public part (src/) and check
+
+def block_rules() -> list[tuple[str, re.Pattern]]:
+    """~/.config/featheryone/publish-block: a literal (whole word, case-insensitive) or "re:" + regex."""
+    rules = []
+    f = CONF / "publish-block"
+    if not f.exists():
+        return rules
+    for line in f.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("re:"):
+            rules.append((line, re.compile(line[3:])))
+        else:
+            rules.append((line, re.compile(r"(?i)(?<![A-Za-z])" + re.escape(line) + r"(?![A-Za-z])")))
+    return rules
+
+
+def scan_text(text: str, rules) -> list[str]:
+    hits = []
+    for name, rx in rules:
+        for m in rx.finditer(text):
+            line = text.count("\n", 0, m.start()) + 1
+            hits.append(f"line {line}: {m.group(0)!r} ({name})")
+            break
+    return hits
+
+
+def parse_export() -> list[tuple[str, str, bool]]:
+    """export.list: SOURCE DEST [+binary]; DEST is relative to src/, a trailing / means a folder."""
+    out = []
+    f = REPO / "export.list"
+    if not f.exists():
+        return out
+    for raw in f.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        binary = line.endswith(" +binary")
+        if binary:
+            line = line[: -len(" +binary")].strip()
+        src, dst = line.split()
+        out.append((os.path.expanduser(src), dst, binary))
+    return out
+
+
+def export_public(report: dict, dry: bool) -> None:
+    rules = block_rules()
+    if not rules:
+        report["errors"].append("no ~/.config/featheryone/publish-block: src/ was not updated")
+        return
+    wanted: set[Path] = set()
+    for src, dst, binary in parse_export():
+        matches = glob.glob(src) if any(c in src for c in "*?[") else ([src] if os.path.lexists(src) else [])
+        for m in matches:
+            if os.path.isdir(m):
+                continue
+            target = SRC / (dst + os.path.basename(m) if dst.endswith("/") else dst)
+            data = read_bytes(m)
+            if len(data) > MAX_BYTES or (b"\0" in data[:8192] and not binary):
+                report["skipped"].append(f"{m}: not exported (binary or large)")
+                continue
+            hits = scan_text(data.decode("utf-8", errors="ignore") if not binary else data.decode("latin-1"), rules)
+            hits += scan_text(str(target.relative_to(SRC)), rules)
+            if hits:
+                report["skipped"].append(f"{m}: NOT exported, forbidden term at {hits[0]}")
+                continue
+            wanted.add(target)
+            executable = os.stat(m).st_mode & 0o111 != 0
+            if target.exists() and target.read_bytes() == data and bool(target.stat().st_mode & 0o111) == executable:
+                report["unchanged"] += 1
+                continue
+            report["written"].append(str(target.relative_to(REPO)))
+            if not dry:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+                target.chmod(0o755 if executable else 0o644)
+    if SRC.exists() and not report["errors"]:
+        for f in sorted(SRC.rglob("*"), reverse=True):
+            if (f.is_file() or f.is_symlink()) and f not in wanted:
+                report["removed"].append(str(f.relative_to(REPO)))
+                if not dry:
+                    f.unlink()
+            elif f.is_dir() and not dry and not any(f.iterdir()):
+                f.rmdir()
+
+
+def publish_check(staged: bool = False, quiet: bool = False) -> int:
+    """Look for forbidden terms (publish-block) in what would go to the public git."""
+    rules = block_rules()
+    if not rules:
+        print("no ~/.config/featheryone/publish-block: cannot check", file=sys.stderr)
+        return 2
+    g = ["git", "-C", str(REPO)]
+    if staged:
+        files = run(g + ["diff", "--cached", "--name-only", "--diff-filter=ACMR"]).stdout.splitlines()
+    else:
+        files = run(g + ["ls-files", "--cached", "--others", "--exclude-standard"]).stdout.splitlines()
+    problems = []
+    for rel in filter(None, files):
+        if staged:
+            blob = subprocess.run(g + ["show", f":{rel}"], capture_output=True).stdout
+        else:
+            path = REPO / rel
+            blob = path.read_bytes() if path.is_file() else b""
+        text = blob.decode("utf-8", errors="ignore") if b"\0" not in blob[:8192] else blob.decode("latin-1")
+        for h in scan_text(text, rules) + [f"in the file name: {x}" for x in scan_text(rel, rules)]:
+            problems.append(f"{rel}: {h}")
+    if not quiet:
+        for x in problems:
+            print("  ! " + x)
+        print(f"publish-check: {len(files)} file(s), {len(problems)} problem(s)")
+    return 1 if problems else 0
+
+
+# ---------------------------------------------------------------- manifests
+
 def _sh(cmd: str, timeout=90) -> str:
     r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout)
     return r.stdout if r.returncode == 0 or r.stdout else f"# error ({r.returncode}): {r.stderr.strip()[:300]}\n"
+
 
 MANIFEST_SPECS = {
     "packages-userinstalled.txt": ("dnf5 repoquery --userinstalled -C --queryformat '%{name}\\n' 2>/dev/null | sort -u", True),
@@ -359,6 +539,7 @@ MANIFEST_SPECS = {
                      "lsblk -o NAME,SIZE,FSTYPE,LABEL,UUID,MOUNTPOINTS | grep -v loop", False),
 }
 
+
 def manifests(report: dict) -> None:
     MANIFESTS.mkdir(parents=True, exist_ok=True)
     for name, (cmd, sort) in MANIFEST_SPECS.items():
@@ -373,8 +554,11 @@ def manifests(report: dict) -> None:
             f.write_text(out)
             report["written"].append(f"manifests/{name}")
 
+
+# ---------------------------------------------------------------- backup
+
 def make_archive(out: Path) -> int:
-    inc, exc, _, _ = parse_list(CONF / "backup-private.list")
+    inc, exc, _, _ = parse_list(PRIVATE / "backup-private.list")
     private = expand(inc, exc, global_excludes=("*/__pycache__/*", "*.pyc", "*/.git/*"))
     count = 0
     with tarfile.open(out, "w:zst") as t:
@@ -385,9 +569,10 @@ def make_archive(out: Path) -> int:
                 continue
             t.add(p, arcname="private/" + os.path.relpath(p, HOME), recursive=False)
             count += 1
-    with tarfile.open(out, "r:zst") as t:
+    with tarfile.open(out, "r:zst") as t:          # check that the archive opens and lists
         members = len(t.getmembers())
     return members
+
 
 def sha256(p: Path) -> str:
     h = hashlib.sha256()
@@ -396,11 +581,17 @@ def sha256(p: Path) -> str:
             h.update(chunk)
     return h.hexdigest()
 
+
 def ssh(script: str, timeout=60) -> subprocess.CompletedProcess:
+    # The server's login shell may not be bash (it could be fish, with an alias-ridden ls):
+    # every remote command goes in as a script piped to `bash -s`.
     return run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", SERVER, "bash", "-s"],
                timeout=timeout, input=script)
 
+
 def server_offline() -> str | None:
+    """Reason not to even try the server: it is off the tailnet. With no answer from Tailscale, try
+    as usual; if it says offline, skip right away instead of waiting for ssh and restic to give up."""
     host = SERVER.rpartition("@")[2].split(".")[0].lower()
     if not host:
         return None
@@ -414,11 +605,14 @@ def server_offline() -> str | None:
             if peer.get("Online"):
                 return None
             seen = (peer.get("LastSeen") or "")[:16].replace("T", " ")
-            return f"server off the tailnet (last seen {seen} UTC); didn't try" if seen else "server off the tailnet; didn't try"
+            return f"server is off the tailnet (last seen {seen} UTC); did not try" if seen else "server is off the tailnet; did not try"
     return None
 
+
 def optional_destinations() -> set[str]:
+    """Destinations whose failure does not raise a warning (backup.serverOptional)."""
     return {"servidor"} if settings_value(settings_load(), "backup.serverOptional") else set()
+
 
 def send_hdd(archive: Path, digest: Path) -> str | None:
     if not os.path.ismount(HDD):
@@ -427,12 +621,13 @@ def send_hdd(archive: Path, digest: Path) -> str | None:
     for f in (archive, digest):
         shutil.copyfile(f, HDD_DIR / f.name)
     if sha256(HDD_DIR / archive.name) != digest.read_text().split()[0]:
-        return "sha256 mismatch on the disk copy"
+        return "sha256 of the copy on the disk does not match"
     old = sorted(HDD_DIR.glob("featheryone-*.tar.zst"))[:-KEEP]
     for f in old:
         f.unlink(missing_ok=True)
         Path(str(f) + ".sha256").unlink(missing_ok=True)
     return None
+
 
 def send_server(archive: Path, digest: Path) -> str | None:
     if offline := server_offline():
@@ -446,13 +641,15 @@ def send_server(archive: Path, digest: Path) -> str | None:
         return f"rsync failed: {r.stderr.strip()[:200]}"
     r = ssh(f"cd {SERVER_DIR} && sha256sum -c --quiet {digest.name}")
     if r.returncode:
-        return "sha256 mismatch on the server copy"
+        return "sha256 of the copy on the server does not match"
     ssh(f"cd {SERVER_DIR} && find . -maxdepth 1 -name 'featheryone-*.tar.zst' -printf '%f\\n' | sort | "
         f"head -n -{KEEP} | while read -r f; do rm -f -- \"$f\" \"$f.sha256\"; done")
     return None
 
+
 SENDERS = {"disco": send_hdd, "servidor": send_server}
 DEST_LABELS = {"disco": "disk", "servidor": "server"}
+
 
 def backup(only: list[str] | None = None, do_capture: bool = True) -> int:
     if do_capture:
@@ -471,7 +668,7 @@ def backup(only: list[str] | None = None, do_capture: bool = True) -> int:
     for d in dests:
         try:
             err = SENDERS[d](archive, digest)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             err = repr(e)
         entry = st["destinations"].setdefault(d, {})
         entry["last_attempt"] = now_iso()
@@ -485,11 +682,14 @@ def backup(only: list[str] | None = None, do_capture: bool = True) -> int:
             print(f"  {DEST_LABELS[d]}: FAILED: {err}")
     st.update(last_archive=name, size=archive.stat().st_size, sha256=digest.read_text().split()[0])
     save_json(STATE / "backup.json", st)
+    # Only the most recent stays in the local staging area (same disk: does not count as a backup).
     for f in sorted(staging.glob("featheryone-*"))[:-2]:
         f.unlink(missing_ok=True)
     return worst
 
+
 def take_lock(wait: bool):
+    """File lock for backup/home-backup/auto. Without waiting: None if another one is running."""
     STATE.mkdir(parents=True, exist_ok=True)
     f = open(LOCK, "w")
     try:
@@ -499,12 +699,15 @@ def take_lock(wait: bool):
         if not wait:
             f.close()
             return None
-    print("another FeatheryOne backup is already running; waiting for it to finish…", flush=True)
+    print("another FeatheryOne backup is already running; waiting for it to finish...", flush=True)
     fcntl.flock(f, fcntl.LOCK_EX)
     return f
 
+
 def game_running() -> bool:
+    # The GPU Screen Recorder replay is only active while a game is running (hypr-game-monitor).
     return subprocess.run(["systemctl", "--user", "is-active", "--quiet", "gsr-replay.service"]).returncode == 0
+
 
 def auto() -> int:
     st = load_json(STATE / "backup.json", {"destinations": {}})
@@ -515,11 +718,12 @@ def auto() -> int:
         if now - epoch(e.get("last_ok")) < DUE_SECONDS:
             continue
         if d == "disco" and not os.path.ismount(HDD):
-            continue
+            continue                  # disk is away: wait for it to come back without redoing the server one
         due.append(d)
     if due and game_running():
         print("game running: backup postponed to the next hour")
         return 0
+    # Server off the tailnet: note it and do not even build the archive for its sake.
     if "servidor" in due and (offline := server_offline()):
         due.remove("servidor")
         entry = st["destinations"].setdefault("servidor", {})
@@ -527,21 +731,22 @@ def auto() -> int:
         save_json(STATE / "backup.json", st)
         print(f"  server: {offline}")
     if due:
-        backup(only=due)
+        backup(only=due)      # failures are recorded in backup.json; the unit does not end up "failed" because of an unreachable destination
     hst = load_json(STATE / "home-backup.json", {"destinations": {}})
     hdue = [d for d in HOME_REPOS
             if now - epoch(hst["destinations"].get(d, {}).get("last_ok")) >= DUE_SECONDS
             and not (d == "disco" and not os.path.ismount(HDD))]
     if hdue and RESTIC_PW.exists() and not game_running():
         home_backup(only=hdue)
+    # Warn (at most once a day) if any destination has had no good backup for 3 days.
     st = load_json(STATE / "backup.json", {"destinations": {}})
     hst = load_json(STATE / "home-backup.json", {"destinations": {}})
     optional = optional_destinations()
-    stale = [d for d in SENDERS
+    stale = [DEST_LABELS[d] for d in SENDERS
              if d not in optional
              and now - epoch(st["destinations"].get(d, {}).get("last_ok")) > STALE_SECONDS
              and now - epoch(st.get("first_run") or now_iso()) > STALE_SECONDS]
-    stale += [f"home-{d}" for d in HOME_REPOS
+    stale += [f"home-{DEST_LABELS[d]}" for d in HOME_REPOS
               if d not in optional and hst["destinations"].get(d, {}).get("last_ok")
               and now - epoch(hst["destinations"][d]["last_ok"]) > STALE_SECONDS]
     st.setdefault("first_run", now_iso())
@@ -552,19 +757,28 @@ def auto() -> int:
     save_json(STATE / "backup.json", st)
     return 0
 
+
+# ---------------------------------------------------------------- home backup (restic)
+# The home data (documents, videos, photos, game worlds...), not the system. Encrypted,
+# deduplicated repositories; the password lives in ~/.config/featheryone/restic-password (which goes
+# into the mirror backups, on the disk and on the server). Lists in private/home-backup/.
 RESTIC_PW = CONF / "restic-password"
-HOME_LISTS = CONF / "home-backup"
+HOME_LISTS = PRIVATE / "home-backup"
 HOME_REPOS = {
     "disco": {"repo": str(HDD / "Backups/restic-home"), "files": "include.txt"},
     "servidor": {"repo": f"sftp:{SERVER}:{SERVER_HOME}/backups/restic-home", "files": "essential.txt"},
 }
 KEEP_ARGS = ["--keep-daily", "7", "--keep-weekly", "4", "--keep-monthly", "12"]
 
+
 def restic(repo: str, *args: str, timeout: int = 6 * 3600) -> subprocess.CompletedProcess:
+    # Over sftp, restic's default ssh waited minutes with the server down; with the same limit as
+    # the rest of the backup, it gives up after 10 s.
     extra = ["-o", f"sftp.command=ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 {SERVER} -s sftp"] \
         if repo.startswith("sftp:") and SERVER else []
     return subprocess.run(["restic", "-r", repo, "--password-file", str(RESTIC_PW), *extra, *args],
                           capture_output=True, text=True, timeout=timeout)
+
 
 def human(n) -> str:
     n = float(n or 0)
@@ -572,6 +786,7 @@ def human(n) -> str:
         if n < 1024 or unit == "TiB":
             return f"{n:.1f} {unit}"
         n /= 1024
+
 
 def home_backup(only: list[str] | None = None) -> int:
     st = load_json(STATE / "home-backup.json", {"destinations": {}})
@@ -591,13 +806,7 @@ def home_backup(only: list[str] | None = None) -> int:
             worst = 1
             save_json(STATE / "home-backup.json", st)
             continue
-        if not (HOME_LISTS / cfg["files"]).is_file():
-            e["error"] = f"no {HOME_LISTS / cfg['files']}; see the wiki"
-            print(f"  home {DEST_LABELS[d]}: {e['error']}")
-            worst = 1
-            save_json(STATE / "home-backup.json", st)
-            continue
-        restic(cfg["repo"], "unlock", timeout=300)
+        restic(cfg["repo"], "unlock", timeout=300)            # removes stale locks only
         r = restic(cfg["repo"], "backup", "--json", "--files-from", str(HOME_LISTS / cfg["files"]),
                    "--exclude-file", str(HOME_LISTS / "exclude.txt"), "--exclude-caches",
                    "--tag", "featheryone", "--host", socket.gethostname())
@@ -608,7 +817,7 @@ def home_backup(only: list[str] | None = None) -> int:
                     summary = json.loads(line)
                 except ValueError:
                     pass
-        if r.returncode in (0, 3) and summary:
+        if r.returncode in (0, 3) and summary:                # 3 = some files unreadable
             e.update(last_ok=now_iso(), snapshot=summary.get("snapshot_id"),
                      added=summary.get("data_added"), processed=summary.get("total_bytes_processed"),
                      error=None if r.returncode == 0 else "some files could not be read")
@@ -627,11 +836,12 @@ def home_backup(only: list[str] | None = None) -> int:
                 if c.returncode:
                     worst = 1
         else:
-            e["error"] = (r.stderr or r.stdout).strip()[-300:] or f"restic exited with code {r.returncode}"
+            e["error"] = (r.stderr or r.stdout).strip()[-300:] or f"restic exited with {r.returncode}"
             print(f"  home {DEST_LABELS[d]}: FAILED: {e['error']}")
             worst = 1
-        save_json(STATE / "home-backup.json", st)
+        save_json(STATE / "home-backup.json", st)       # after each destination: status already shows what finished
     return worst
+
 
 def home_snapshots() -> int:
     for d, cfg in HOME_REPOS.items():
@@ -642,6 +852,9 @@ def home_snapshots() -> int:
         print(f"== {DEST_LABELS[d]} ({cfg['repo']})")
         print((r.stdout or r.stderr).strip())
     return 0
+
+
+# ---------------------------------------------------------------- restore
 
 def restore(paths: list[str], yes: bool) -> int:
     meta = load_json(META, {})
@@ -697,16 +910,21 @@ def restore(paths: list[str], yes: bool) -> int:
     if not yes:
         print("\n(dry run) to apply: feathery restore", *paths, "--yes")
     elif backup_dir.exists():
-        print(f"previous versions saved in {backup_dir}")
+        print(f"previous versions kept in {backup_dir}")
     return 0
+
+
+# ---------------------------------------------------------------- settings
+# Single source for the options Caelestia does not cover. Only keys with a real backend get in:
+# each one has validation and an applier. Missing file = all defaults (the behaviour it always had).
 
 SETTINGS = CONF / "settings.json"
 VARIANTS = ["auto", "tonalspot", "vibrant", "expressive", "content", "fidelity", "fruitsalad", "rainbow", "neutral", "monochrome"]
 SCHEMA = {
     "palette.mode": {
         "type": "enum", "values": ["dynamic", "fixed", "custom"], "default": "dynamic",
-        "help": "dynamic: the palette follows the Waywallen wallpaper. fixed: changing the wallpaper does not change the palette "
-                "(Super+Shift+W still forces it). custom: the palette comes from palette.customSeed.",
+        "help": "dynamic: the palette follows the Waywallen wallpaper. fixed: changing the wallpaper does not change "
+                "the palette (Super+Shift+W still forces it). custom: the palette comes from palette.customSeed.",
     },
     "palette.variant": {
         "type": "enum", "values": VARIANTS, "default": "auto",
@@ -715,7 +933,7 @@ SCHEMA = {
     },
     "palette.lightDark": {
         "type": "enum", "values": ["auto", "light", "dark"], "default": "auto",
-        "help": "auto = light or dark by wallpaper brightness; or always light / always dark.",
+        "help": "auto = light or dark from the wallpaper brightness; or always light / always dark.",
     },
     "palette.multicolor": {
         "type": "bool", "default": True,
@@ -725,12 +943,24 @@ SCHEMA = {
         "type": "color", "default": "#7c5cff",
         "help": "accent colour (#rrggbb) used when palette.mode = custom.",
     },
+    "appearance.terminalIcon": {
+        "type": "enum", "values": ["holi", "padrao"], "default": "holi",
+        "help": "terminal (kitty) icon in the bar: holi = FeatheryOne's own drawing, painted with the palette; "
+                "padrao = Caelestia's terminal symbol. The shell switches instantly.",
+    },
+    "appearance.glass": {
+        "type": "enum", "values": ["padrao", "liquido"], "default": "padrao",
+        "help": "desktop transparency: padrao = the plain one, opacity only (no GPU cost); liquido = "
+                "liquid glass (hyprglass plugin) behind every transparent window and layer. Turns off in game "
+                "mode and in fullscreen. Takes effect instantly.",
+    },
     "backup.serverOptional": {
         "type": "bool", "default": False,
-        "help": "true: the server is a spare destination. Failing there does not raise a warning (not in the phone app either); "
-                "the disk backup stays watched.",
+        "help": "true: the server is a fallback destination. Failing on it does not raise a warning (not even in the phone app); "
+                "the disk backup stays monitored.",
     },
 }
+
 
 def parse_value(key: str, raw):
     spec = SCHEMA[key]
@@ -750,7 +980,10 @@ def parse_value(key: str, raw):
         raise ValueError(f"{key} accepts: {', '.join(spec['values'])}")
     return raw
 
+
 def settings_load(strict: bool = False) -> dict:
+    """Missing file = {} (defaults). Corrupt: reads as {} but, in strict mode, refuses to write
+    over it (so the other keys are not wiped)."""
     if not SETTINGS.exists():
         return {}
     try:
@@ -758,9 +991,10 @@ def settings_load(strict: bool = False) -> dict:
     except (OSError, ValueError) as e:
         if strict:
             raise SystemExit(f"{SETTINGS} is corrupt ({e}); fix or delete it before writing")
-        print(f"warning: {SETTINGS} unreadable ({e}); using defaults", file=sys.stderr)
+        print(f"warning: {SETTINGS} unreadable ({e}); using the defaults", file=sys.stderr)
         return {}
     return data if isinstance(data, dict) else {}
+
 
 def settings_value(data: dict, key: str):
     node = data
@@ -769,6 +1003,7 @@ def settings_value(data: dict, key: str):
             return SCHEMA[key]["default"]
         node = node[part]
     return node
+
 
 def settings_validate(data: dict) -> list[str]:
     errors = []
@@ -784,17 +1019,21 @@ def settings_validate(data: dict) -> list[str]:
             else:
                 try:
                     if parse_value(key, v) != v:
-                        errors.append(f"{key} = {v!r} (not normalized)")
+                        errors.append(f"{key} = {v!r} (not in normalised form)")
                 except ValueError as e:
                     errors.append(f"{key} = {v!r} ({e})")
     walk(data)
     return errors
 
+
 def regenerate_palette(reason: str) -> None:
+    # Explicit palette change: regenerate from the current wallpaper the usual way
+    # (wallpaper-sync without WALLPAPER_SYNC_TRIGGER, so it applies even with palette.mode = fixed).
     r = subprocess.run(["systemd-run", "--user", "--collect", "--no-block", "--quiet",
                         "--unit", f"featheryone-palette-{int(time.time())}",
                         str(HOME / ".local/bin/wallpaper-sync")], capture_output=True, text=True)
     print(f"palette: regenerating ({reason})" if r.returncode == 0 else f"palette: could not regenerate: {r.stderr.strip()}")
+
 
 def apply_palette(key: str, old, new, data: dict) -> None:
     mode = settings_value(data, "palette.mode")
@@ -806,6 +1045,7 @@ def apply_palette(key: str, old, new, data: dict) -> None:
             regenerate_palette("custom colour")
     else:
         regenerate_palette(key.split(".")[1])
+
 
 def settings_cmd(args: list[str]) -> int:
     data = settings_load(strict=bool(args) and args[0] in ("set", "reset"))
@@ -849,7 +1089,7 @@ def settings_cmd(args: list[str]) -> int:
         for part in parts[:-1]:
             node = node.setdefault(part, {})
         if args[0] == "reset":
-            node.pop(parts[-1], None)
+            node.pop(parts[-1], None)            # reset = the default applies again (the key disappears from the file)
             if not node and len(parts) > 1:
                 data.pop(parts[0], None)
         else:
@@ -863,11 +1103,17 @@ def settings_cmd(args: list[str]) -> int:
         print(f"{key}: {old} -> {value}")
         if not no_apply and old != value and key.startswith("palette."):
             apply_palette(key, old, value, data)
+        if not no_apply and old != value and key == "appearance.glass":
+            # featheryd loads or unloads the plugin and applies the config to the Hyprland session.
+            subprocess.run([str(Path.home() / ".local/bin/glass"), "apply"], check=False)
         return 0
     print("usage: feathery settings [get [KEY] | set KEY VALUE [--no-apply] | reset KEY | schema]", file=sys.stderr)
     return 2
 
+
 def palette_cmd(args: list[str]) -> int:
+    """feathery palette preview [key=value ...] returns a JSON {mode, variant, colours} without applying anything.
+    feathery palette apply [key=value ...] saves them all at once and regenerates the palette just once."""
     if args and args[0] == "apply":
         data = settings_load(strict=True)
         changes = {}
@@ -934,7 +1180,12 @@ def palette_cmd(args: list[str]) -> int:
     sys.stdout.write(r.stdout)
     return 0
 
+
+# ---------------------------------------------------------------- status
+
 def status_json(parts: set[str]) -> int:
+    """Stable contract for other programs (the phone app): schema 1, no sudo and no network.
+    Snapshots come from the file that featheryone-snapshot-status.service writes as root."""
     out: dict = {"schema": 1, "time": now_iso(), "warnings": []}
     if "backup" in parts:
         st = load_json(STATE / "backup.json", {"destinations": {}})
@@ -958,11 +1209,15 @@ def status_json(parts: set[str]) -> int:
             r = run(["git", "-C", str(repo), "status", "--porcelain"], timeout=10)
             return len(r.stdout.splitlines()) if r.returncode == 0 else None
         last = run(["git", "-C", str(REPO), "log", "-1", "--format=%cI"], timeout=10)
-        out["git"] = {"public_dirty": dirty(REPO), "public_last": last.stdout.strip() or None}
+        out["git"] = {"public_dirty": dirty(REPO), "public_last": last.stdout.strip() or None,
+                      "private_dirty": dirty(PRIVATE)}
     print(json.dumps(out, ensure_ascii=False, sort_keys=True))
     return 0
 
+
+# Written by featheryone-snapshot-status.service (root, 0644): the JSON needs no sudo to read.
 SNAPSHOT_EXPORT = Path("/run/featheryone/snapshots.json")
+
 
 def snapshots_json(warnings: list) -> dict | None:
     try:
@@ -986,15 +1241,16 @@ def snapshots_json(warnings: list) -> dict | None:
             "items": [{"id": s["name"], "time": iso(s["created"]), "type": kind(s), "note": s.get("comments") or ""}
                       for s in sorted(snaps, key=lambda s: s["created"], reverse=True)]}
 
+
 def status() -> int:
-    print(f"FeatheryOne at {REPO}")
+    print(f"FeatheryOne em {REPO}")
     r = run(["sudo", "-n", SNAPSHOT_TOOL, "list", "--json"], timeout=60)
     try:
         snaps = json.loads(r.stdout)
         daily = [s for s in snaps if "daily" in s["tags"]]
         pre = [s for s in snaps if s["kind"] == "pre-dnf"]
         last_daily = datetime.fromtimestamp(daily[-1]["created"]).isoformat(timespec="minutes") if daily else None
-        print(f"snapshots: {len(snaps)} total · last daily {age(last_daily)} · {len(pre)} pre-dnf")
+        print(f"snapshots: {len(snaps)} in total · last daily {age(last_daily)} · {len(pre)} pre-dnf")
     except ValueError:
         print(f"snapshots: could not list ({r.stderr.strip()[:120]})")
     st = load_json(STATE / "backup.json", {"destinations": {}})
@@ -1014,27 +1270,32 @@ def status() -> int:
     rep = capture(dry=True, quiet=True)
     pending = len(rep["written"]) + len(rep["removed"])
     print(f"mirror: captured {age(cap.get('time'))} · {pending} change(s) on the system since then"
-          + (f" · {len(rep['skipped'])} skipped" if rep["skipped"] else ""))
-    if (REPO / ".git").exists():
-        changes = run(["git", "-C", str(REPO), "status", "--porcelain"]).stdout.count("\n")
-        last = run(["git", "-C", str(REPO), "log", "-1", "--format=%h %cs %s"]).stdout.strip() or "no commits yet"
-        print(f"git: {changes} item(s) outside the last commit · last commit: {last}")
+          + (f" · {len(rep['skipped'])} ignored" if rep["skipped"] else ""))
+    for label, path in (("public git", REPO), ("private git", PRIVATE)):
+        if (path / ".git").exists():
+            changes = run(["git", "-C", str(path), "status", "--porcelain"]).stdout.count("\n")
+            last = run(["git", "-C", str(path), "log", "-1", "--format=%h %cs %s"]).stdout.strip() or "no commits yet"
+            print(f"{label}: {changes} item(s) outside the last commit · last commit: {last}")
+    print("public check: " + ("ok" if publish_check(quiet=True) == 0 else "PROBLEMS (run feathery publish-check)"))
     if shutil.which("desktop-auto-update"):
         line = run(["desktop-auto-update", "status"]).stdout.splitlines()[:1]
         print(f"auto-update: {line[0] if line else '?'}")
     if BUILD_TOOL.exists():
         r = run([sys.executable, str(BUILD_TOOL), "verify", "--summary"], timeout=120)
-        print(f"build local: {(r.stdout.strip().splitlines() or ['?'])[-1]}")
+        print(f"local build: {(r.stdout.strip().splitlines() or ['?'])[-1]}")
     return 0
 
+
+# ---------------------------------------------------------------- main
+
 def main() -> int:
-    ap = argparse.ArgumentParser(prog="feathery", description=HELP_DESCRIPTION,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=HELP_COMMANDS)
+    ap = argparse.ArgumentParser(prog="feathery", description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("Commands:")[1])
     sub = ap.add_subparsers(dest="cmd", required=True)
     st = sub.add_parser("status")
     st.add_argument("--json", action="store_true", help="stable JSON output, no sudo")
     st.add_argument("--only", default="backup,home_backup,snapshots,auto_update,git",
-                    help="parts of the JSON, comma-separated (backup, home_backup, snapshots)")
+                    help="JSON parts, comma-separated (backup, home_backup, snapshots)")
     c = sub.add_parser("capture"); c.add_argument("--dry-run", action="store_true")
     sub.add_parser("drift")
     b = sub.add_parser("backup"); b.add_argument("--only", action="append", choices=list(SENDERS))
@@ -1046,14 +1307,17 @@ def main() -> int:
     pl = sub.add_parser("palette"); pl.add_argument("args", nargs=argparse.REMAINDER)
     hb = sub.add_parser("home-backup"); hb.add_argument("--only", action="append", choices=list(HOME_REPOS))
     sub.add_parser("home-snapshots")
+    pc = sub.add_parser("publish-check"); pc.add_argument("--staged", action="store_true")
     a = ap.parse_args()
     if a.cmd == "settings":
         return settings_cmd(a.args)
+    if a.cmd == "publish-check":
+        return publish_check(a.staged)
     if a.cmd == "palette":
         return palette_cmd(a.args)
-    if a.cmd in ("capture", "drift", "backup", "auto") and not (CONF / "capture.list").exists():
-        print("no ~/.config/featheryone/capture.list; see the wiki", file=sys.stderr)
-        return 1
+    if not (PRIVATE / "capture.list").exists() and a.cmd not in ("snapshot",):
+        print(f"repository not found: {REPO} (set FEATHERYONE_REPO)", file=sys.stderr)
+        return 2
     if a.cmd == "status":
         return status_json(set(a.only.split(","))) if a.json else status()
     if a.cmd in ("capture", "drift"):
@@ -1062,7 +1326,7 @@ def main() -> int:
     if a.cmd in ("backup", "auto", "home-backup"):
         lock = take_lock(wait=a.cmd != "auto")
         if lock is None:
-            print("another FeatheryOne backup is already running; this run was skipped")
+            print("another FeatheryOne backup is already running; this round was skipped")
             return 0
     if a.cmd == "backup":
         return backup(a.only, not a.no_capture)
@@ -1076,8 +1340,9 @@ def main() -> int:
         return restore(a.paths, a.yes)
     os.execvp("sudo", ["sudo", "-n", SNAPSHOT_TOOL, *a.args])
 
+
 if __name__ == "__main__":
     import signal
-    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)   # `feathery drift | head` exits quietly
     sys.stdout.reconfigure(line_buffering=True)
     raise SystemExit(main())

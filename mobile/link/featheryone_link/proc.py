@@ -1,3 +1,8 @@
+"""Desktop programs called by the service: fixed argv, no shell and with a deadline.
+
+`start` does not wait for the program: /v1/status launches them all at once and the total
+time stays close to the slowest one instead of the sum.
+"""
 from __future__ import annotations
 
 import os
@@ -7,15 +12,17 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+
 @dataclass(frozen=True)
 class Result:
-    code: int | None
+    code: int | None   # None: timed out or the program does not exist
     out: str
     err: str
 
     @property
     def ok(self) -> bool:
         return self.code == 0
+
 
 class Running:
     def __init__(self, proc: subprocess.Popen | None, deadline: float, error: str = ""):
@@ -37,10 +44,14 @@ class Running:
             return Result(None, "", "timed out")
         return Result(self._proc.returncode, out.decode(errors="replace"), err.decode(errors="replace"))
 
+
 def child_env(home: Path) -> dict[str, str]:
+    """Environment of the called programs: the service's own, with a fixed PATH and without the
+    socket activation variables."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("LISTEN_")}
     env["PATH"] = f"{home}/.local/bin:/usr/local/bin:/usr/bin:/bin"
     return env
+
 
 class Runner:
     def __init__(self, env: dict[str, str]):
@@ -58,14 +69,8 @@ class Runner:
     def run(self, argv: list[str], timeout: float = 2.0, extra_env: dict[str, str] | None = None) -> Result:
         return self.start(argv, timeout, extra_env).result()
 
-    def stream(self, argv: list[str]) -> subprocess.Popen | None:
-        try:
-            return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL, env=self.env)
-        except OSError:
-            return None
-
     def detach(self, argv: list[str]) -> None:
+        """Launch without waiting (notifications). A thread reaps the process when it exits."""
         try:
             proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL, env=self.env)

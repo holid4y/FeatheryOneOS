@@ -1,12 +1,18 @@
+"""HTTP server of featheryone-link.
+
+Serves on the sockets systemd hands over (or ones opened by hand in development mode), one
+thread per connection, and exits when idle. The next connection makes systemd start the
+service again, so nothing keeps running while the app is closed.
+"""
 from __future__ import annotations
 
 import json
 import os
 import selectors
 import socket
+import struct
 import threading
 import time
-from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from email.message import Message
 from http.server import BaseHTTPRequestHandler
@@ -16,7 +22,9 @@ from urllib.parse import parse_qsl, urlsplit
 from . import log
 
 MAX_BODY = 64 * 1024
+# One part of a file upload; the app sends large files in several parts.
 MAX_UPLOAD = 64 * 1024 * 1024
+
 
 class ApiError(Exception):
     def __init__(self, status: int, code: str, message: str, headers: dict[str, str] | None = None):
@@ -26,7 +34,9 @@ class ApiError(Exception):
         self.message = message
         self.headers = headers or {}
 
+
 class BodyStream:
+    """Large body (file upload), read in chunks by the route instead of being held in memory."""
 
     def __init__(self, rfile, size: int):
         self._rfile = rfile
@@ -41,6 +51,7 @@ class BodyStream:
             raise ApiError(400, "bad_request", "The body arrived incomplete.")
         self.remaining -= len(data)
         return data
+
 
 @dataclass
 class Request:
@@ -63,36 +74,41 @@ class Request:
             raise ApiError(400, "bad_request", "The body must be a JSON object.")
         return data
 
+
 @dataclass
 class FileBody:
+    """A slice of a file opened by the route; sent with sendfile, and the server closes the file."""
     file: BinaryIO
     offset: int
     length: int
 
-@dataclass
-class StreamBody:
-    chunks: Iterator[bytes]
-    close: Callable[[], None] = lambda: None
 
 @dataclass
 class Response:
     status: int = 200
     payload: object = None
     headers: dict[str, str] = field(default_factory=dict)
-    body: bytes | FileBody | StreamBody | None = None
+    # Non-JSON body: ready-made bytes or a file slice.
+    body: bytes | FileBody | None = None
     content_type: str = "application/octet-stream"
+
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "featheryone-link"
     sys_version = ""
+    # Headers and body go out in a single write (the flush comes at the end of each request).
     wbufsize = -1
     disable_nagle_algorithm = True
     error_content_type = "application/json; charset=utf-8"
     error_message_format = '{"error":"http_%(code)d","message":"%(message)s"}'
 
     def setup(self) -> None:
+        # Doubles as the read deadline: a connection idle for longer is closed, so the process
+        # can exit even if the app leaves the connection open in the background.
         self.timeout = self.server.keepalive
+        # TCP_NODELAY does not exist on the panel's local socket.
+        self.disable_nagle_algorithm = self.request.family != socket.AF_UNIX
         super().setup()
 
     def version_string(self) -> str:
@@ -111,6 +127,7 @@ class Handler(BaseHTTPRequestHandler):
         self._dispatch()
 
     def log_message(self, format: str, *args) -> None:
+        # No per-request log: the Home screen refreshes every 5 s and would flood the journal.
         pass
 
     def _dispatch(self) -> None:
@@ -132,9 +149,10 @@ class Handler(BaseHTTPRequestHandler):
         except ApiError as e:
             resp = Response(e.status, {"error": e.code, "message": e.message}, e.headers)
         except Exception:
-            log.exception(f"error in {self.command} {split.path}")
+            log.exception(f"error on {self.command} {split.path}")
             resp = Response(500, {"error": "internal", "message": "Internal error on the PC."})
         if stream is not None and stream.remaining:
+            # Unread body left over (error in the middle of an upload): the connection cannot be reused.
             self.close_connection = True
         self._send(resp)
         self.server.touch()
@@ -149,6 +167,7 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "bad_request", "Invalid Content-Length.")
         size = int(lengths[0])
         if size > MAX_BODY:
+            # Large bodies only on upload routes, and the decision is made before reading any byte.
             accepts = getattr(self.server.app, "accepts_upload", None)
             if size <= MAX_UPLOAD and accepts is not None and accepts(self.command, path):
                 return b"", BodyStream(self.rfile, size)
@@ -170,9 +189,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", resp.content_type)
         elif body:
             self.send_header("Content-Type", "application/json; charset=utf-8")
-        if isinstance(extra, StreamBody):
-            self.send_header("Transfer-Encoding", "chunked")
-        elif resp.status not in (204, 304):
+        if resp.status not in (204, 304):
             self.send_header("Content-Length", str(extra.length if isinstance(extra, FileBody) else len(body)))
         if "Cache-Control" not in resp.headers:
             self.send_header("Cache-Control", "no-store")
@@ -184,12 +201,11 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if isinstance(extra, FileBody):
             self._send_file(extra)
-        elif isinstance(extra, StreamBody):
-            self._send_chunks(extra)
         elif body:
             self.wfile.write(body)
 
     def _send_file(self, part: FileBody) -> None:
+        # socket.sendfile honours the socket timeout: a client stalled longer than the keepalive is dropped.
         try:
             self.wfile.flush()
             if part.length:
@@ -197,15 +213,6 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             part.file.close()
 
-    def _send_chunks(self, stream: StreamBody) -> None:
-        try:
-            for chunk in stream.chunks:
-                if chunk:
-                    self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
-                    self.wfile.flush()
-            self.wfile.write(b"0\r\n\r\n")
-        finally:
-            stream.close()
 
 class Server:
     def __init__(self, app, listeners: list[socket.socket], *, idle_timeout: float = 60.0,
@@ -220,6 +227,7 @@ class Server:
         self._active = 0
         self._per_peer: dict[str, int] = {}
         self._last = time.monotonic()
+        # With open connections the loop only checks now and then whether it can exit.
         self.busy_poll = 1.0
 
     def touch(self) -> None:
@@ -227,6 +235,7 @@ class Server:
             self._last = time.monotonic()
 
     def serve(self) -> None:
+        """Serve until idle for idle_timeout seconds with no open connections."""
         selector = selectors.DefaultSelector()
         for sock in self._listeners:
             sock.setblocking(False)
@@ -255,6 +264,13 @@ class Server:
         except OSError as e:
             log.warn(f"accept failed: {e}")
             return
+        if listener.family == socket.AF_UNIX:
+            # The local socket (the tablet panel goes through featheryd): only the user themselves.
+            if peer_uid(conn) != os.getuid():
+                log.warn("local connection from another user refused")
+                conn.close()
+                return
+            addr = (LOCAL_PEER, 0)
         ip = addr[0]
         with self._lock:
             full = self._active >= self._max_connections or self._per_peer.get(ip, 0) >= self._max_per_peer
@@ -290,10 +306,23 @@ class Server:
                     self._per_peer[ip] -= 1
                 self._last = time.monotonic()
 
+
+# Address that marks connections from the local socket; no real IP has this form.
+LOCAL_PEER = "local"
+
+
+def peer_uid(conn: socket.socket) -> int:
+    """The uid of whoever is on the other end of a Unix socket (SO_PEERCRED)."""
+    creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    return struct.unpack("3i", creds)[1]
+
+
 def systemd_listeners(env=os.environ, first_fd: int = 3) -> list[socket.socket]:
+    """Sockets passed by systemd socket activation (LISTEN_FDS), as in sd_listen_fds."""
     if env.get("LISTEN_PID") != str(os.getpid()):
         return []
     count = int(env.get("LISTEN_FDS", "0"))
+    # Programs launched by the service must not think the sockets are theirs.
     for name in ("LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"):
         env.pop(name, None)
     sockets = []
@@ -303,7 +332,9 @@ def systemd_listeners(env=os.environ, first_fd: int = 3) -> list[socket.socket]:
         sockets.append(sock)
     return sockets
 
+
 def open_listeners(addresses: list[str]) -> list[socket.socket]:
+    """Open sockets on "ip:port" or "[ipv6]:port", for development mode."""
     sockets = []
     for address in addresses:
         host, sep, port = address.rpartition(":")

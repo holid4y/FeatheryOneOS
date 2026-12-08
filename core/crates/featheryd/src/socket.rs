@@ -1,3 +1,5 @@
+//! Socket local do daemon (`$XDG_RUNTIME_DIR/featheryone/featheryd.sock`).
+
 use std::cell::RefCell;
 use std::fs::{self, DirBuilder};
 use std::os::unix::fs::DirBuilderExt;
@@ -6,12 +8,16 @@ use std::rc::Rc;
 
 use featheryone::log::{log, Priority};
 use featheryone::notify::Notice;
-use featheryone::protocol::{decode_request, Envelope, Reply, Request};
+use featheryone::protocol::{
+    decode_request, Envelope, FailingRule, IntegrityFinding, Reply, Request,
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::{notify_service, Core, DaemonError};
 
+/// Opens the socket. A socket that still accepts connections belongs to another running
+/// daemon; one that does not is left over from a dead daemon and can be replaced.
 pub fn bind(path: &Path) -> Result<UnixListener, DaemonError> {
     if let Some(dir) = path.parent() {
         DirBuilder::new()
@@ -32,10 +38,40 @@ pub fn bind(path: &Path) -> Result<UnixListener, DaemonError> {
 async fn handle(request: Request, core: &Rc<RefCell<Core>>) -> Reply {
     match request {
         Request::Ping => Reply::Pong,
+        Request::StreamStatus => crate::stream_audio::status(&core.borrow()),
+        Request::StreamChoose { app, choice } => {
+            crate::stream_audio::choose(&mut core.borrow_mut(), &app, choice)
+        }
         Request::ShadowHistory => Reply::ShadowHistory {
             today: crate::shadow::today(),
             history: core.borrow().shadow_history.clone(),
         },
+        Request::IntegrityStatus => {
+            let core = core.borrow();
+            Reply::IntegrityStatus {
+                at: crate::integrity_daily::at_of(core.integrity_daily.last),
+                findings: core
+                    .integrity_daily
+                    .findings
+                    .iter()
+                    .map(|finding| IntegrityFinding {
+                        cause: finding.cause.clone(),
+                        problem: finding.problem.clone(),
+                        fix: finding.fix.clone(),
+                    })
+                    .collect(),
+                failing: core
+                    .integrity_daily
+                    .attempts
+                    .iter()
+                    .filter(|(_, attempts)| attempts.is_failing())
+                    .map(|(cause, attempts)| FailingRule {
+                        cause: cause.clone(),
+                        consecutive: attempts.consecutive,
+                    })
+                    .collect(),
+            }
+        }
         Request::ManifestStatus => {
             let c = core.borrow();
             Reply::ManifestStatus {
@@ -72,6 +108,11 @@ async fn handle(request: Request, core: &Rc<RefCell<Core>>) -> Reply {
         Request::NotifyFlush => Reply::Flushed {
             count: notify_service::flush(core).await,
         },
+        Request::HealthRun { notify } => {
+            let (report, exit) =
+                crate::health::round(core.clone(), crate::health::Trigger::Cli { notify }).await;
+            Reply::HealthRun { report, exit }
+        }
         Request::DaemonInfo => {
             let c = core.borrow();
             Reply::DaemonInfo {
@@ -106,7 +147,7 @@ pub async fn serve(stream: UnixStream, core: Rc<RefCell<Core>>) {
                     Priority::Error,
                     "core",
                     "socket.reply-unserializable",
-                    &format!("could not serialize the response: {e}"),
+                    &format!("reply that cannot be serialized: {e}"),
                 );
                 break;
             }

@@ -1,3 +1,8 @@
+//! hypr-peek-desktop: hold Super+B to peek at the desktop and, on release, restore the previous
+//! workspaces and focus. The empty workspaces of each screen follow the rules in hyprland.lua
+//! (91 = main, 92 = top), chosen by the monitor's role (`featheryone::monitors`), never by the
+//! order of the connectors.
+
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -7,11 +12,14 @@ use featheryone::manifest::Monitors;
 use featheryone::monitors::{self, Role};
 use serde_json::Value;
 
+/// The empty workspace for each role.
 const MAIN_WORKSPACE: i64 = 91;
 const TOP_WORKSPACE: i64 = 92;
-
+/// Spares for screens without a role, in the order they appear.
 const SPARE_WORKSPACES: std::ops::RangeInclusive<i64> = 93..=99;
 
+/// Runs the peek: `on` saves the current state and jumps to the empty workspaces; `off`
+/// restores everything and deletes the state.
 pub fn run(
     action: &str,
     hyprctl: &Path,
@@ -74,7 +82,7 @@ fn on(hyprctl: &Path, state: &Path, config: &Monitors) -> u8 {
     }
     let special: Vec<Option<i64>> = monitors
         .iter()
-        .map(|m| match monitors::role_of(m, config) {
+        .map(|m| match monitors::role_of(m, &monitors, config) {
             Some(Role::Main) => Some(MAIN_WORKSPACE),
             Some(Role::Top) => Some(TOP_WORKSPACE),
             None => None,
@@ -144,6 +152,7 @@ fn off(hyprctl: &Path, state: &Path) -> u8 {
     0
 }
 
+/// A `-j` query that has to succeed, like check_output in the script.
 fn query(hyprctl: &Path, what: &str) -> Option<String> {
     let output = Command::new(hyprctl).args(["-j", what]).output().ok()?;
     if !output.status.success() {
@@ -152,10 +161,11 @@ fn query(hyprctl: &Path, what: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
+/// A focus dispatch through hyprctl eval; fails if hyprctl complains.
 fn focus(hyprctl: &Path, field: &str, value: &str) -> Result<(), ()> {
     let arg = format!(
         "hl.dispatch(hl.dsp.focus({{{field}={}}}))",
-        crate::python_json::string(value, true)
+        featheryone::python_json::string(value, true)
     );
     let status = Command::new(hyprctl)
         .args(["eval", &arg])
@@ -169,18 +179,19 @@ fn focus(hyprctl: &Path, field: &str, value: &str) -> Result<(), ()> {
     }
 }
 
+/// The state JSON in the same compact format as the script (json.dumps).
 fn state_text(workspaces: &[(String, i64)], focused: &str, window: Option<&str>) -> String {
     let pairs: Vec<String> = workspaces
         .iter()
-        .map(|(name, id)| format!("[{}, {}]", crate::python_json::string(name, true), id))
+        .map(|(name, id)| format!("[{}, {}]", featheryone::python_json::string(name, true), id))
         .collect();
     let window = window
-        .map(|w| crate::python_json::string(w, true))
+        .map(|w| featheryone::python_json::string(w, true))
         .unwrap_or_else(|| "null".into());
     format!(
         "{{\"workspaces\": [{}], \"focused\": {}, \"window\": {window}}}",
         pairs.join(", "),
-        crate::python_json::string(focused, true)
+        featheryone::python_json::string(focused, true)
     )
 }
 
@@ -206,17 +217,17 @@ mod tests {
 
     #[test]
     fn json_string_escapes_like_json_dumps() {
-        assert_eq!(crate::python_json::string("DP-2", true), "\"DP-2\"");
+        assert_eq!(featheryone::python_json::string("DP-2", true), "\"DP-2\"");
         assert_eq!(
-            crate::python_json::string("a\"b\\c\n", true),
+            featheryone::python_json::string("a\"b\\c\n", true),
             "\"a\\\"b\\\\c\\n\""
         );
         assert_eq!(
-            crate::python_json::string("ção", true),
-            "\"\\u00e7\\u00e3o\""
+            featheryone::python_json::string("café", true),
+            "\"caf\\u00e9\""
         );
         assert_eq!(
-            crate::python_json::string("\u{1f600}", true),
+            featheryone::python_json::string("\u{1f600}", true),
             "\"\\ud83d\\ude00\""
         );
     }

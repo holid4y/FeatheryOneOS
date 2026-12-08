@@ -1,4 +1,16 @@
+//! Manifest launchers (`[[launcher]]`): `feathery launch <name> [args]`, or `feathery` itself
+//! invoked through a link named after the launcher (`mc-java`, `helium`...).
+//!
+//! Each behaviour comes from a manifest field. The order: a link matching some route goes to the
+//! target launcher; `via` applies this launcher's environment and arguments and continues to the
+//! other one; without a program, an error notice; with NoNewPrivs, a dedicated systemd unit;
+//! `start_first` starts the app clean before handing over the arguments; and then the app runs:
+//! in place of the caller (exec), holding the screen lock (`inhibit_idle`), detached (`detach`)
+//! or, with `inspect_inject`, as a child of a launcher that stays alive until the app exits so
+//! it can inject the script through the inspector.
+
 use std::fs;
+use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -6,8 +18,10 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use featheryone::launch_env::{self, MAX_HOPS};
+use featheryone::log::{log, Priority};
 use featheryone::manifest::{self, Launcher, Manifest, StartFirst};
 use featheryone::notify::{self, Level, Notice};
+use featheryone_dualboot::inspect::{self, Outcome};
 
 const SCREENSAVER: &str = "org.freedesktop.ScreenSaver";
 const SCREENSAVER_PATH: &str = "/org/freedesktop/ScreenSaver";
@@ -24,6 +38,7 @@ fn home() -> String {
     std::env::var("HOME").unwrap_or_default()
 }
 
+/// `~/...` becomes a path under HOME; anything else is left as is (absolute or a name for PATH).
 fn expand(path: &Path) -> PathBuf {
     launch_env::expand(path, Path::new(&home()))
 }
@@ -32,6 +47,7 @@ fn template(value: &str) -> String {
     launch_env::template(value, &home())
 }
 
+/// Exit code as the shell would give it: the program's own, or 128 + the signal that killed it.
 fn exit_code(status: ExitStatus) -> u8 {
     let code = status
         .code()
@@ -54,7 +70,7 @@ pub fn run(name: &str, args: &[String]) -> u8 {
     match find(&manifest, name) {
         Some(launcher) => launch(&manifest, launcher, args, 0),
         None => {
-            eprintln!("{name}: no such launcher in {}", path.display());
+            eprintln!("{name}: launcher is not in {}", path.display());
             2
         }
     }
@@ -64,6 +80,8 @@ fn find<'m>(manifest: &'m Manifest, name: &str) -> Option<&'m Launcher> {
     manifest.launchers.iter().find(|l| l.name() == name)
 }
 
+/// Variables this launcher sets, already with their final values (for the app and for the -E of
+/// systemd-run).
 fn env_changes(l: &Launcher) -> Vec<(String, String)> {
     let current = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let mut out = Vec::new();
@@ -102,6 +120,8 @@ fn launch(m: &Manifest, l: &Launcher, args: &[String], hops: u8) -> u8 {
     let changes = env_changes(l);
     let fixed: Vec<String> = l.args.iter().map(|a| template(a)).collect();
     if let Some(via) = &l.via {
+        // The other launcher inherits this one's environment: the CLI is single-threaded up
+        // to here.
         for (k, v) in &changes {
             std::env::set_var(k, v);
         }
@@ -131,8 +151,15 @@ fn launch(m: &Manifest, l: &Launcher, args: &[String], hops: u8) -> u8 {
             return 1;
         }
     }
+    let inspection = prepare_inspection(l);
+    // --inspect goes before the caller's arguments: the link (golive://...) stays last.
     let all: Vec<String> = fixed
         .into_iter()
+        .chain(
+            inspection
+                .iter()
+                .map(|i| format!("--inspect=127.0.0.1:{}", i.port)),
+        )
         .chain(passthrough.iter().cloned())
         .collect();
     if let Some(unit) = &l.no_new_privs {
@@ -145,7 +172,10 @@ fn launch(m: &Manifest, l: &Launcher, args: &[String], hops: u8) -> u8 {
                 cmd.arg("-E").arg(k).env(k, v);
             }
             cmd.arg("--").arg(&program).args(&all);
-            return failed(l, Path::new("systemd-run"), cmd.exec());
+            return match &inspection {
+                Some(inspection) => start_unit_and_inject(l, &mut cmd, inspection),
+                None => failed(l, Path::new("systemd-run"), cmd.exec()),
+            };
         }
     }
     let mut cmd = Command::new(&program);
@@ -156,6 +186,9 @@ fn launch(m: &Manifest, l: &Launcher, args: &[String], hops: u8) -> u8 {
     for var in &l.unset {
         cmd.env_remove(var);
     }
+    if let Some(inspection) = &inspection {
+        return run_and_inject(l, &program, &mut cmd, inspection);
+    }
     if let Some(first) = &l.start_first {
         if !all.is_empty() && all.iter().all(|a| a.starts_with(&first.args_prefix)) {
             start_clean(first, &program);
@@ -165,7 +198,9 @@ fn launch(m: &Manifest, l: &Launcher, args: &[String], hops: u8) -> u8 {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-
+        // Like nohup: the app does not die along with the caller's terminal.
+        // SAFETY: only changes a signal's action in the child, before the exec; nothing
+        // that allocates.
         unsafe {
             cmd.pre_exec(|| {
                 libc::signal(libc::SIGHUP, libc::SIG_IGN);
@@ -182,6 +217,150 @@ fn launch(m: &Manifest, l: &Launcher, args: &[String], hops: u8) -> u8 {
             .unwrap_or_else(|e| failed(l, &program, e));
     }
     failed(l, &program, cmd.exec())
+}
+
+/// The injection ready to run: the script already read, the inspector port and the deadline.
+struct Inspection {
+    port: u16,
+    script: String,
+    timeout: Duration,
+}
+
+/// Prepares `inspect_inject` at launch time: reads the script (edits take effect on the next
+/// launch) and picks a free loopback port. Without either, the app opens as usual, without
+/// `--inspect`: the app does not depend on the script.
+fn prepare_inspection(l: &Launcher) -> Option<Inspection> {
+    let spec = l.inspect_inject.as_ref()?;
+    let path = expand(&spec.script);
+    let name = l.name();
+    let script = fs::read_to_string(&path)
+        .map_err(|e| {
+            log(
+                Priority::Warning,
+                "launch",
+                "inject.script-unreadable",
+                &format!(
+                    "{name}: could not read {}: {e}; the app opens without the script",
+                    path.display()
+                ),
+            );
+        })
+        .ok()?;
+    let port = free_loopback_port()
+        .map_err(|e| {
+            log(
+                Priority::Warning,
+                "launch",
+                "inject.no-port",
+                &format!(
+                    "{name}: no free port for the inspector: {e}; the app opens without the script"
+                ),
+            );
+        })
+        .ok()?;
+    Some(Inspection {
+        port,
+        script,
+        timeout: Duration::from_secs(spec.timeout),
+    })
+}
+
+/// A free loopback port: the system picks one (port 0) and it is released right away for the
+/// app to use. Someone may grab it in between; the injection only accepts a Node target, and the
+/// app opens the same way without an inspector.
+fn free_loopback_port() -> std::io::Result<u16> {
+    Ok(TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+        .local_addr()?
+        .port())
+}
+
+/// The app as a child of this process, which stays alive to inject the script while the app
+/// starts and then waits for it to exit. The exit code is the app's.
+fn run_and_inject(l: &Launcher, program: &Path, cmd: &mut Command, inspection: &Inspection) -> u8 {
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => return failed(l, program, e),
+    };
+    // The injection stops on its own if the app exits before the inspector (single instance: the
+    // new process hands its arguments to the one already running and exits).
+    inject_and_log(l, inspection, &mut || !matches!(child.try_wait(), Ok(None)));
+    match child.wait() {
+        Ok(status) => exit_code(status),
+        Err(e) => failed(l, program, e),
+    }
+}
+
+/// The app in a systemd unit (the NoNewPrivs case): `systemd-run` exits as soon as the unit
+/// starts, so the app process is not a child of this one and the injection only stops on a
+/// timeout, a closed port or a lost connection.
+fn start_unit_and_inject(l: &Launcher, cmd: &mut Command, inspection: &Inspection) -> u8 {
+    match cmd.status() {
+        Ok(status) if status.success() => {}
+        Ok(status) => return exit_code(status),
+        Err(e) => return failed(l, Path::new("systemd-run"), e),
+    }
+    inject_and_log(l, inspection, &mut || false);
+    0
+}
+
+/// Runs the injection and logs how it ended. Nothing here kills or delays the app: a failure
+/// becomes a log warning, and the app is already running.
+fn inject_and_log(l: &Launcher, inspection: &Inspection, app_gone: &mut dyn FnMut() -> bool) {
+    let name = l.name();
+    let record = |priority, event: &str, message: String| {
+        log(priority, "launch", event, &format!("{name}: {message}"));
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            record(
+                Priority::Warning,
+                "inject.failed",
+                format!("no runtime to inject the script: {e}"),
+            );
+            return;
+        }
+    };
+    let result = runtime.block_on(inspect::inject(
+        inspection.port,
+        &inspection.script,
+        inspection.timeout,
+        app_gone,
+    ));
+    match result {
+        Ok(Outcome::Injected) => record(
+            Priority::Info,
+            "inject.done",
+            "script injected through the inspector".into(),
+        ),
+        Ok(Outcome::NeverUp) => record(
+            Priority::Info,
+            "inject.never-up",
+            format!(
+                "the inspector did not show up within {} s; the app continues without the script",
+                inspection.timeout.as_secs()
+            ),
+        ),
+        Ok(Outcome::AppExited) => record(
+            Priority::Info,
+            "inject.app-exited",
+            "the app exited before the inspector (single instance: the arguments went to the one already running)"
+                .into(),
+        ),
+        Ok(Outcome::InspectorGone) => record(
+            Priority::Info,
+            "inject.inspector-gone",
+            "the inspector disappeared mid-injection; the process went away".into(),
+        ),
+        Err(e) => record(
+            Priority::Warning,
+            "inject.failed",
+            format!("the injection failed: {e}"),
+        ),
+    }
 }
 
 fn failed(l: &Launcher, program: &Path, e: std::io::Error) -> u8 {
@@ -205,6 +384,8 @@ fn no_new_privs() -> bool {
     })
 }
 
+/// Error notice sent straight to the notification server (errors do not wait for a game, so
+/// there is no need to go through the daemon). Without D-Bus, only the stderr message remains.
 fn missing_notice(m: &Manifest, title: &str, program: &Path) {
     eprintln!("{title}: missing {}", program.display());
     let notice = Notice {
@@ -232,11 +413,13 @@ fn pid_alive(pidfile: &Path) -> bool {
     let pid = fs::read_to_string(pidfile)
         .ok()
         .and_then(|s| s.trim().parse::<libc::pid_t>().ok());
-
+    // SAFETY: kill with signal 0 only asks whether the process exists.
     pid.is_some_and(|pid| pid > 0 && unsafe { libc::kill(pid, 0) } == 0)
 }
 
+/// Any process of the user with this name (like `pgrep -u $UID -x`).
 fn process_running(name: &str) -> bool {
+    // SAFETY: getuid neither fails nor touches memory.
     let uid = unsafe { libc::getuid() }.to_string();
     let Ok(entries) = fs::read_dir("/proc") else {
         return false;
@@ -256,6 +439,8 @@ fn process_running(name: &str) -> bool {
     })
 }
 
+/// The app is closed: starts it without arguments, detached, and waits for it to be ready
+/// before returning.
 fn start_clean(first: &StartFirst, program: &Path) {
     let pidfile = expand(&first.pidfile);
     if pid_alive(&pidfile) {
@@ -265,7 +450,8 @@ fn start_clean(first: &StartFirst, program: &Path) {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-
+    // SAFETY: setsid in the child before the exec, like `setsid -f`: its own session,
+    // detached from us.
     unsafe {
         cmd.pre_exec(|| {
             libc::setsid();
@@ -284,6 +470,8 @@ fn start_clean(first: &StartFirst, program: &Path) {
     sleep(Duration::from_secs(first.settle));
 }
 
+/// Holds the screen lock, runs the app until it exits and releases it. Without a lock server,
+/// the app runs all the same.
 fn holding_idle(app: &str, reason: &str, cmd: &mut Command) -> std::io::Result<u8> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()

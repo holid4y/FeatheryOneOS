@@ -11,6 +11,13 @@ import qs.services
 import qs.utils
 import qs.modules.nexus.common
 
+// FeatheryOne Settings › Colours.
+// Source of truth: ~/.config/featheryone/settings.json ("palette" key), written only by
+// `feathery palette apply` (validation + atomic write + one regeneration). The preview comes from
+// `feathery palette preview`, which computes the colours without applying anything. The applied
+// palette arrives through the Colours service (scheme.json), as in the rest of the shell, and from
+// there reaches Hyprland, GTK/Qt, the terminal, Steam, Equicord, COSMIC and so on through the
+// existing infrastructure.
 PageBase {
     id: root
 
@@ -30,6 +37,9 @@ PageBase {
     property var previewColours: ({})
     property string previewInfo
     property string status
+    // Transparency (appearance.glass): takes effect immediately, without the palette's Apply button.
+    property string glass: "padrao"
+    property string glassStatus
     readonly property bool dirty: JSON.stringify(pending) !== JSON.stringify(saved)
     readonly property bool multicolorApplies: pending.mode !== "custom" && (pending.variant === "auto" || pending.variant === "content")
 
@@ -62,6 +72,10 @@ PageBase {
         MenuItem { text: qsTr("Neutral"); icon: "palette"; value: "neutral" },
         MenuItem { text: qsTr("Monochrome"); icon: "palette"; value: "monochrome" }
     ]
+    readonly property list<MenuItem> glassItems: [
+        MenuItem { text: qsTr("Plain"); icon: "opacity"; value: "padrao" },
+        MenuItem { text: qsTr("Liquid glass"); icon: "water_drop"; value: "liquido" }
+    ]
     readonly property list<MenuItem> lightDarkItems: [
         MenuItem { text: qsTr("From the wallpaper"); icon: "brightness_auto"; value: "auto" },
         MenuItem { text: qsTr("Light"); icon: "light_mode"; value: "light" },
@@ -70,11 +84,15 @@ PageBase {
 
     function load(text: string): void {
         let p = {};
+        let g = "padrao";
         try {
-            p = JSON.parse(text).palette || {};
+            const all = JSON.parse(text);
+            p = all.palette || {};
+            g = all.appearance?.glass ?? "padrao";
         } catch (e) {
             p = {};
         }
+        glass = g;
         const s = Object.assign({}, defaults, p);
         saved = s;
         pending = Object.assign({}, s);
@@ -109,7 +127,7 @@ PageBase {
         width: root.cappedWidth
         spacing: Tokens.spacing.extraSmall / 2
 
-        
+        // Objects with no visuals live here: PageBase only accepts a single Item as content.
         FileView {
             path: `${Paths.home}/.config/featheryone/settings.json`
             watchChanges: true
@@ -144,6 +162,12 @@ PageBase {
                     }
                 }
             }
+        }
+
+        Process {
+            id: glassProc
+
+            onExited: code => root.glassStatus = code === 0 ? "" : qsTr("Could not change the transparency (run `glass apply` in the terminal to see why).")
         }
 
         Process {
@@ -336,6 +360,38 @@ PageBase {
             Layout.fillWidth: true
             Layout.topMargin: Tokens.spacing.medium
             text: qsTr("The wallpaper picker and the “Dark theme” switch on the Wallpaper & style page only last until the next wallpaper change; the options here stay saved and apply across the whole system.")
+            color: Colours.palette.m3outline
+            font: Tokens.font.label.small
+            wrapMode: Text.WordWrap
+        }
+
+        SectionHeader {
+            text: qsTr("Transparency")
+        }
+
+        SelectRow {
+            first: true
+            last: true
+            label: qsTr("Windows and panels")
+            subtext: root.glass === "liquido"
+                ? qsTr("Liquid glass behind everything transparent, tinted with the palette. Turns off in game mode and in fullscreen.")
+                : qsTr("Opacity only, no blur: the lightest option for the GPU.")
+            menuItems: root.glassItems
+            active: root.glassItems.find(i => i.value === root.glass) ?? root.glassItems[0]
+            onSelected: item => {
+                if (item.value === root.glass || glassProc.running)
+                    return;
+                root.glass = item.value;
+                root.glassStatus = qsTr("Switching…");
+                glassProc.command = [root.tool, "settings", "set", "appearance.glass", item.value];
+                glassProc.running = true;
+            }
+        }
+
+        StyledText {
+            Layout.fillWidth: true
+            visible: root.glassStatus !== ""
+            text: root.glassStatus
             color: Colours.palette.m3outline
             font: Tokens.font.label.small
             wrapMode: Text.WordWrap

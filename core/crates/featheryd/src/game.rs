@@ -1,3 +1,7 @@
+//! "Game open" = the manifest unit (`[notify] game_unit`, `gsr-replay.service`) being active,
+//! the same criterion as `featheryone-notify`. The daemon subscribes to the unit's state changes
+//! on the user D-Bus: it wakes up only when the state changes, never to poll.
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -34,16 +38,20 @@ async fn active_state(conn: &Connection, unit: &OwnedObjectPath) -> zbus::Result
     String::try_from(value)
 }
 
+/// Follows the unit until the connection drops. The state goes to `core.game`; when the game
+/// closes, whatever was waiting in the notification queue is flushed.
 pub async fn watch(conn: Connection, unit_name: String, core: Rc<RefCell<Core>>) {
     if let Err(e) = follow(&conn, &unit_name, &core).await {
         log(
             Priority::Warning,
             "core",
             "game.unavailable",
-            &format!("no game state ({unit_name}): {e}; notifications will not wait for the game"),
+            &format!("no game state ({unit_name}): {e}; notifications do not wait for a game"),
         );
     }
-    core.borrow_mut().game = None;
+    let mut c = core.borrow_mut();
+    c.game = None;
+    c.sync_panel_replay();
 }
 
 async fn follow(conn: &Connection, unit_name: &str, core: &Rc<RefCell<Core>>) -> zbus::Result<()> {
@@ -57,16 +65,15 @@ async fn follow(conn: &Connection, unit_name: &str, core: &Rc<RefCell<Core>>) ->
         )
         .await?;
     let unit: OwnedObjectPath = reply.body().deserialize()?;
-
-    conn.call_method(Some(SYSTEMD), MANAGER_PATH, Some(MANAGER), "Subscribe", &())
-        .await?;
+    // systemd only emits unit signals to whoever subscribed.
+    featheryone::systemd::subscribe(conn).await?;
     let rule = MatchRule::builder()
         .msg_type(Type::Signal)
         .interface(PROPERTIES)
         .member("PropertiesChanged")
         .path(unit.as_str())
         .build()?;
-
+    // Subscribe before the first read so a change in between is not missed.
     let mut changes = MessageStream::for_match_rule(rule, conn, None).await?;
     set_game(core, is_open(&active_state(conn, &unit).await?)).await;
     while let Some(message) = changes.next().await {
@@ -106,6 +113,7 @@ async fn set_game(core: &Rc<RefCell<Core>>, open: bool) {
             c.game_changed = Some(std::time::Instant::now());
         }
         c.game = Some(open);
+        c.sync_panel_replay();
         was_open && !open
     };
     if closed_now {

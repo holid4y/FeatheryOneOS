@@ -1,49 +1,62 @@
+//! The games part of the session: the decision for each window (is it a game? does it go to the
+//! main monitor? does the replay start?) follows the steps of `hypr-game-monitor`, and the
+//! executor only acts in active mode, with the same dispatches and the same unit.
+
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use featheryone::games;
+use featheryone::hypr::ask;
 use featheryone::manifest::Monitors;
 use featheryone::monitors::{self, Role};
 
+/// The tag that the Hyprland rules recognise as a game window.
 pub const GAME_TAG: &str = "+pc-game";
-
+/// Medal-style replay: it only stops after this long without a game, so switching launchers or
+/// reopening the game does not reset the buffer.
 pub const STOP_GRACE: Duration = Duration::from_secs(20);
-
+/// Lets the compositor finish mapping the window before it is queried.
 pub const SETTLE: Duration = Duration::from_millis(80);
-
+/// How long a new window keeps being re-checked: class, title and contentType can arrive after
+/// the map (TF2's "Loader Authentication").
 pub const PENDING: Duration = Duration::from_secs(15);
-
+/// How often a pending window is re-checked.
 pub const RECHECK: Duration = Duration::from_secs(2);
-
+/// Time allowed for the shadow comparison after the decision about the window.
 pub const COMPARE_SETTLE: Duration = Duration::from_secs(5);
 
+/// What the core does with a game window (active mode only).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
+    /// Move the window to the main monitor, focus it and tag it.
     Route {
         address: String,
         class: String,
-
+        /// Name of the target monitor, for the log.
         monitor: String,
-
+        /// Active workspace of the main monitor; `None` when the window is already on it.
         move_to: Option<i64>,
     },
     StartReplay,
     StopReplay,
 }
 
+/// What closing a window means for the set of games.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Closed {
+    /// It was the last game window in the set: the replay stops after the grace period.
     LastGame,
-
+    /// It was a game and others remain in the set: the replay stays on, and the scan prunes what no longer exists.
     MoreGames,
-
+    /// It was not a game window.
     NotAGame,
 }
 
+/// The game decision: the open game windows (the `routed` set of hypr-game-monitor) and whether
+/// the replay is on because of them.
 #[derive(Debug, Default)]
 pub struct GameMonitor {
     routed: HashSet<String>,
@@ -55,6 +68,8 @@ impl GameMonitor {
         Self::default()
     }
 
+    /// Initial scan: games that were already open when the service starts go to the main
+    /// monitor, and the replay starts if any remain.
     pub fn scan(
         &mut self,
         clients: &[Value],
@@ -76,6 +91,7 @@ impl GameMonitor {
         actions
     }
 
+    /// A new window: moves it to the main monitor and applies the tag; the replay starts on the first game.
     pub fn window_opened(
         &mut self,
         client: &Value,
@@ -90,6 +106,7 @@ impl GameMonitor {
         actions
     }
 
+    /// The window closed: was it a game, and was it the last one?
     pub fn window_closed(&mut self, address: &str) -> Closed {
         if !self.routed.remove(address) {
             return Closed::NotAGame;
@@ -101,18 +118,31 @@ impl GameMonitor {
         }
     }
 
+    /// Is this window in the set of games?
+    pub fn is_routed(&self, address: &str) -> bool {
+        self.routed.contains(address)
+    }
+
+    /// Is there a game window in the set?
     pub fn has_games(&self) -> bool {
         !self.routed.is_empty()
     }
 
+    /// The dispatch failed: the window becomes a candidate again on the next scan, as in the
+    /// shell monitor, which only marks it after moving.
     pub fn unroute(&mut self, address: &str) {
         self.routed.remove(address);
     }
 
+    /// The replay stopped: the grace period passed with no new game.
     pub fn replay_stopped(&mut self) {
         self.replay_on = false;
     }
 
+    /// The same per-window decision as `route` in hypr-game-monitor: a game not seen yet gets
+    /// the tag, and the move with focus follows if it is not on the main monitor. `None` when
+    /// it is not a game, was already routed, the address is not usable in Lua or the main
+    /// monitor is missing.
     fn route(&mut self, client: &Value, monitors: &[Value], config: &Monitors) -> Option<Action> {
         let address = client["address"].as_str()?;
         if self.routed.contains(address) {
@@ -139,6 +169,7 @@ impl GameMonitor {
         })
     }
 
+    /// The replay starts once, when a game window first appears.
     fn start_replay_once(&mut self, actions: &mut Vec<Action>) {
         if !self.routed.is_empty() && !self.replay_on {
             self.replay_on = true;
@@ -147,37 +178,15 @@ impl GameMonitor {
     }
 }
 
+/// The address comes from Hyprland (0x + hexadecimal) and goes into Lua: no free text.
 fn valid_address(address: &str) -> bool {
     address
         .strip_prefix("0x")
         .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-pub async fn ask(requests: &Path, request: &str) -> Result<String, String> {
-    let ask = async {
-        let mut stream = tokio::net::UnixStream::connect(requests)
-            .await
-            .map_err(|e| format!("Hyprland socket: {e}"))?;
-        stream
-            .write_all(request.as_bytes())
-            .await
-            .map_err(|e| format!("writing the request: {e}"))?;
-        stream
-            .shutdown()
-            .await
-            .map_err(|e| format!("closing the write side: {e}"))?;
-        let mut answer = String::new();
-        stream
-            .read_to_string(&mut answer)
-            .await
-            .map_err(|e| format!("Hyprland response: {e}"))?;
-        Ok(answer)
-    };
-    tokio::time::timeout(Duration::from_secs(3), ask)
-        .await
-        .map_err(|_| "Hyprland did not respond".to_owned())?
-}
-
+/// The game actions: the same dispatches as hypr-game-monitor through the request socket, and
+/// the replay unit through the user systemd D-Bus, without spawning a process.
 pub struct Executor {
     requests: PathBuf,
     bus: zbus::Connection,
@@ -222,6 +231,7 @@ impl Executor {
         }
     }
 
+    /// An `eval hl.dispatch(...)`: Hyprland answers `ok` or the error.
     async fn dispatch(&self, lua: &str) -> Result<(), String> {
         let reply = ask(&self.requests, &format!("eval hl.dispatch({lua})")).await?;
         match reply.trim() {
@@ -230,6 +240,7 @@ impl Executor {
         }
     }
 
+    /// Starts or stops the replay unit, like `systemctl --user --no-block`.
     async fn unit(&self, member: &str) -> Result<(), String> {
         self.bus
             .call_method(
@@ -249,6 +260,7 @@ impl Executor {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::path::Path;
     use std::process::{Child, Command, Stdio};
     use std::sync::{Arc, Mutex};
 
@@ -259,13 +271,15 @@ mod tests {
     fn monitors() -> Vec<Value> {
         vec![
             json!({
-                "id": 0, "name": "DP-2", "model": "LC24RG50",
-                "description": "Samsung Electric Company LC24RG50",
+                "id": 0, "name": "DP-2", "model": "MainDisplay-144",
+                "description": "Monitor Co MainDisplay-144",
+                "refreshRate": 143.98, "width": 1920, "height": 1080,
                 "activeWorkspace": {"id": 1, "name": "1"},
             }),
             json!({
-                "id": 1, "name": "HDMI-A-1", "model": "SAMSUNG",
-                "description": "Samsung Electric Company SAMSUNG",
+                "id": 1, "name": "HDMI-A-1", "model": "TopTV-60",
+                "description": "Display Co TopTV-60",
+                "refreshRate": 60.0, "width": 1920, "height": 1080,
                 "activeWorkspace": {"id": 2, "name": "2"},
             }),
         ]
@@ -282,7 +296,7 @@ mod tests {
         actions
             .iter()
             .find(|a| matches!(a, Action::Route { .. }))
-            .expect("sem roteamento")
+            .expect("no routing action")
     }
 
     #[test]
@@ -351,7 +365,7 @@ mod tests {
         let actions = monitor.scan(&[game_client("0x55", 1)], &monitors(), &config());
         assert_eq!(actions.len(), 2, "{actions:?}");
         monitor.unroute("0x55");
-
+        // The next scan routes it again, without restarting the replay.
         let again = monitor.scan(&[game_client("0x55", 1)], &monitors(), &config());
         assert_eq!(
             route_of(&again),
@@ -384,7 +398,7 @@ mod tests {
             .stdin(Stdio::null())
             .spawn()
             .expect("sleep");
-
+        // Between fork and exec /proc still shows the test's environment: wait for HYPR_GAME.
         let has_game_env = |pid: u32| {
             std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|env| {
                 env.windows(b"HYPR_GAME=1".len())
@@ -395,7 +409,7 @@ mod tests {
         while !has_game_env(child.id()) {
             assert!(
                 std::time::Instant::now() < deadline,
-                "o filho não subiu com HYPR_GAME"
+                "the child did not start with HYPR_GAME"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -451,6 +465,16 @@ mod tests {
     }
 
     #[test]
+    fn is_routed_follows_the_windows_the_scan_took_and_the_ones_that_closed() {
+        let mut monitor = GameMonitor::new();
+        monitor.scan(&[game_client("0x55", 0)], &monitors(), &config());
+        assert!(monitor.is_routed("0x55"));
+        assert!(!monitor.is_routed("0x66"));
+        monitor.window_closed("0x55");
+        assert!(!monitor.is_routed("0x55"));
+    }
+
+    #[test]
     fn closing_one_of_two_games_leaves_the_other_and_the_replay_on() {
         let mut monitor = GameMonitor::new();
         monitor.scan(
@@ -468,16 +492,15 @@ mod tests {
     fn a_routed_window_opening_again_without_closing_does_nothing() {
         let mut monitor = GameMonitor::new();
         monitor.scan(&[game_client("0x55", 0)], &monitors(), &config());
-
+        // The user may have moved the window after the first placement: it stays where it is.
         let actions = monitor.window_opened(&game_client("0x55", 1), &monitors(), &config());
         assert!(actions.is_empty(), "{actions:?}");
     }
 
     #[test]
-    fn without_the_main_monitor_nothing_is_routed() {
+    fn without_monitors_nothing_is_routed() {
         let mut monitor = GameMonitor::new();
-        let only_top: Vec<Value> = vec![monitors()[1].clone()];
-        let actions = monitor.scan(&[game_client("0x55", 1)], &only_top, &config());
+        let actions = monitor.scan(&[game_client("0x55", 1)], &[], &config());
         assert!(actions.is_empty(), "{actions:?}");
     }
 
@@ -492,6 +515,7 @@ mod tests {
             .is_empty());
     }
 
+    /// Fake request socket: records what it received and answers `reply`.
     struct FakeRequests {
         seen: Arc<Mutex<Vec<String>>>,
         tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -556,6 +580,7 @@ mod tests {
         }
     }
 
+    /// Private session D-Bus, the same as in the daemon tests.
     fn private_bus() -> (std::process::Child, String) {
         let mut child = Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--print-address=1"])
@@ -676,7 +701,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reply_other_than_ok_fails_the_dispatch() {
         let dir = tempfile::tempdir().unwrap();
-        let fake = FakeRequests::start(dir.path(), "erro aqui");
+        let fake = FakeRequests::start(dir.path(), "error here");
         let (mut bus, address) = private_bus();
         let conn = zbus::connection::Builder::address(address.as_str())
             .build()
@@ -697,7 +722,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.contains("pc-game"), "{error}");
-        assert!(error.contains("erro aqui"), "{error}");
+        assert!(error.contains("error here"), "{error}");
         fake.stop();
         let _ = bus.kill();
         let _ = bus.wait();

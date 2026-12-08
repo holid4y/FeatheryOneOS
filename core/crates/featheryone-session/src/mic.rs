@@ -1,3 +1,9 @@
+//! mic-toggle: mutes and unmutes the microphone in every app at once. The mute applies to the
+//! PipeWire node, so no app receives the audio, even those that do not show "muted". All
+//! physical inputs (Audio/Source) are included; the soundboard's virtual microphone is left
+//! out: the voice stops and the sounds keep playing. The beep and the Caelestia notice report
+//! what actually happened after re-reading the state from PipeWire.
+
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -9,18 +15,20 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+/// The time the script allows PipeWire to update the node's Props after wpctl.
 const VERIFY_TIMEOUT: Duration = Duration::from_millis(500);
-
+/// The time limit for each external program, like the script's timeout=5.
 const PROGRAM_TIMEOUT: Duration = Duration::from_secs(5);
-
+/// The beep's stream hint: the replay clip carries the microphone on track 1.
 const MIC_STREAM_PROPS: &str = "{ application.name = \"mic-toggle\" }";
-
+/// The beep tones: 70 ms with an 8 ms fade, 48 kHz mono, a 25 ms pause in between.
 const RATE: f64 = 48000.0;
 const TONE_LEN: usize = 3360;
 const TONE_FADE: f64 = 384.0;
 const TONE_PAUSE: usize = 1200;
 const SAMPLE_AMPLITUDE: f64 = 0.3;
 
+/// The programs and files the shortcut uses, at whatever paths the caller decides.
 #[derive(Debug, Clone)]
 pub struct MicToggle {
     pub pw_dump: PathBuf,
@@ -48,6 +56,7 @@ impl Default for MicToggle {
     }
 }
 
+/// A physical audio input, with a three-state mute for when no reading is available.
 #[derive(Debug, Clone, PartialEq)]
 struct Source {
     id: i64,
@@ -57,6 +66,7 @@ struct Source {
     priority: i64,
 }
 
+/// The error the script would let escape, with the name and message Python would print.
 #[derive(Debug)]
 enum MicError {
     NotFound(String),
@@ -88,6 +98,7 @@ impl MicError {
                 format!("[Errno 13] Permission denied: '{program}'")
             }
             MicError::CalledProcess(program, code) => {
+                // The repr of the command list goes into the text, as in this version of Python.
                 format!("Command '['{program}']' returned non-zero exit status {code}.")
             }
             MicError::Timeout(program) => {
@@ -102,6 +113,7 @@ impl MicError {
     }
 }
 
+/// Runs the shortcut. `action` is the first argument; without it, a toggle.
 pub fn run(mic: &MicToggle, action: Option<&str>, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     let action = action.unwrap_or("toggle");
     if !matches!(action, "toggle" | "mute" | "unmute" | "status") {
@@ -115,7 +127,7 @@ pub fn run(mic: &MicToggle, action: Option<&str>, out: &mut dyn Write, err: &mut
                 mic,
                 "error",
                 "Microphone not responding",
-                &format!("PipeWire did not respond ({}).", error.class()),
+                &format!("PipeWire did not answer ({}).", error.class()),
                 "error",
             );
             let _ = writeln!(err, "mic-toggle: {}", error.message());
@@ -130,14 +142,15 @@ fn execute(mic: &MicToggle, action: &str, out: &mut dyn Write) -> Result<u8, Mic
         let _ = writeln!(out, "{}", status_json(&items));
         return Ok(0);
     }
-
+    // Two presses in a row must not read the same state and cancel each other out: the lock
+    // waits for the other press to finish writing before reading.
     let lock = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .open(&mic.lock)
         .map_err(|e| MicError::OSError(e.to_string()))?;
-
+    // The same exclusive lock as the script's `flock`.
     lock.lock().map_err(|e| MicError::OSError(e.to_string()))?;
     let toggled = locked_toggle(mic, action);
     drop(lock);
@@ -150,7 +163,8 @@ fn execute(mic: &MicToggle, action: &str, out: &mut dyn Write) -> Result<u8, Mic
         } => (target, failed, after),
     };
     let (level, title, message, icon) = report(target, &after);
-
+    // The beep reflects what is actually in PipeWire, not the intent. Without the tones
+    // (unwritable folder), the beep is skipped and the notice still goes out.
     let beep_muted = if level == "info" {
         target
     } else {
@@ -168,9 +182,11 @@ fn execute(mic: &MicToggle, action: &str, out: &mut dyn Write) -> Result<u8, Mic
     })
 }
 
+/// The result of the core step inside the lock.
 enum ToggleOutcome {
+    /// No source at all: the "nothing found" notice has already been given.
     NoSources,
-
+    /// (target, ids that failed in wpctl, re-read state).
     Done {
         target: bool,
         failed: Vec<i64>,
@@ -178,6 +194,7 @@ enum ToggleOutcome {
     },
 }
 
+/// The core step inside the lock: read, decide, change and re-read until the deadline.
 fn locked_toggle(mic: &MicToggle, action: &str) -> Result<ToggleOutcome, MicError> {
     let items = read_sources(mic)?;
     if items.is_empty() {
@@ -207,6 +224,7 @@ fn locked_toggle(mic: &MicToggle, action: &str) -> Result<ToggleOutcome, MicErro
     })
 }
 
+/// The physical sources from the PipeWire dump: id, display name, mute, usage and priority.
 fn read_sources(mic: &MicToggle) -> Result<Vec<Source>, MicError> {
     let (success, code, stdout) = capture(&mic.pw_dump, &[], PROGRAM_TIMEOUT)?;
     if !success {
@@ -215,9 +233,42 @@ fn read_sources(mic: &MicToggle) -> Result<Vec<Source>, MicError> {
     let text = String::from_utf8_lossy(&stdout).to_string();
     let dump: Vec<Value> =
         serde_json::from_str(&text).map_err(|e| MicError::JsonDecode(json_message(&text, &e)))?;
-    Ok(sources(&dump))
+    let mut items = sources(&dump);
+    for source in &mut items {
+        let id = source.id.to_string();
+        let (success, code, stdout) =
+            capture(&mic.wpctl, &["get-volume", id.as_str()], PROGRAM_TIMEOUT)?;
+        if !success {
+            return Err(MicError::CalledProcess("wpctl".into(), code));
+        }
+        if let Some(muted) = wpctl_muted(&String::from_utf8_lossy(&stdout)) {
+            source.muted = Some(muted);
+        }
+    }
+    Ok(items)
 }
 
+/// The mute state in the output of `wpctl get-volume <id>` (`Volume: 0.40 [MUTED]`). This is the
+/// reading that counts: `pw-dump`'s `Props` does not always carry an input's mute. Empty
+/// output = no reading.
+pub fn wpctl_muted(output: &str) -> Option<bool> {
+    (!output.trim().is_empty()).then(|| output.contains("[MUTED]"))
+}
+
+/// The physical inputs in the dump (id and the `Props` mute, when declared), in `status` order,
+/// for callers that need to re-read each one's mute through `wpctl` (the tablet panel).
+pub fn source_mutes(dump: &[Value]) -> Vec<(i64, Option<bool>)> {
+    sources(dump).iter().map(|s| (s.id, s.muted)).collect()
+}
+
+/// The `muted` field of `status` from each input's mute: `Some(true)` only if all are muted
+/// (an input with no reading counts as open), `None` with no inputs.
+pub fn all_muted(states: &[Option<bool>]) -> Option<bool> {
+    (!states.is_empty()).then(|| states.iter().all(|m| *m == Some(true)))
+}
+
+/// Filters the Audio/Source nodes from the dump and sorts them like the script: the one in use
+/// first, then WirePlumber's priority, then the id.
 fn sources(dump: &[Value]) -> Vec<Source> {
     let mut result = Vec::new();
     for obj in dump {
@@ -257,6 +308,15 @@ fn sources(dump: &[Value]) -> Vec<Source> {
     result
 }
 
+/// The mute state of the physical inputs in a PipeWire dump, like the `muted` field of
+/// `status`: `Some(true)` only if all are muted, `None` when there are no inputs.
+pub fn muted_in(dump: &[Value]) -> Option<bool> {
+    let states: Vec<Option<bool>> = sources(dump).iter().map(|s| s.muted).collect();
+    all_muted(&states)
+}
+
+/// True = mute. On toggle, any open input (or one with no declared mute) makes all of them
+/// mute.
 fn decide(items: &[Source], action: &str) -> bool {
     match action {
         "mute" => true,
@@ -265,6 +325,7 @@ fn decide(items: &[Source], action: &str) -> bool {
     }
 }
 
+/// The Caelestia notice is a single line: the main one by name and the rest counted.
 fn names_of(labels: &[&str]) -> String {
     if labels.len() <= 2 {
         labels.join(" and ")
@@ -273,6 +334,7 @@ fn names_of(labels: &[&str]) -> String {
     }
 }
 
+/// (level, title, message, icon) of the notice, from the re-read state.
 fn report(target: bool, after: &[Source]) -> (&'static str, &'static str, String, &'static str) {
     if after.is_empty() {
         return (
@@ -297,10 +359,11 @@ fn report(target: bool, after: &[Source]) -> (&'static str, &'static str, String
     if target {
         ("info", "Microphone muted", names_of(&labels), "mic_off")
     } else {
-        ("info", "Microphone unmuted", names_of(&labels), "mic")
+        ("info", "Microphone on", names_of(&labels), "mic")
     }
 }
 
+/// The Caelestia notice (the "toaster" IPC), without waiting: the shortcut does not block on it.
 fn toast(mic: &MicToggle, level: &str, title: &str, message: &str, icon: &str) {
     let _ = Command::new(&mic.qs)
         .args([
@@ -320,6 +383,9 @@ fn toast(mic: &MicToggle, level: &str, title: &str, message: &str, icon: &str) {
         .spawn();
 }
 
+/// The result beep, with `application.name = mic-toggle` for track 1 of the clips.
+/// The tones already exist by the time it gets here; a missing pw-play is ignored, as in the
+/// script.
 fn beep(mic: &MicToggle, muted: bool) {
     let _ = Command::new(&mic.pw_play)
         .args([
@@ -337,6 +403,7 @@ fn beep(mic: &MicToggle, muted: bool) {
         .spawn();
 }
 
+/// Ensures both tones exist, regenerating both if either is missing.
 fn ensure_sounds(dir: &Path) -> std::io::Result<()> {
     let on = dir.join("on.wav");
     let off = dir.join("off.wav");
@@ -348,6 +415,7 @@ fn ensure_sounds(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A tone with fades at both ends, like the script's generator.
 fn tone(freq: f64) -> Vec<f64> {
     (0..TONE_LEN)
         .map(|i| {
@@ -360,6 +428,7 @@ fn tone(freq: f64) -> Vec<f64> {
         .collect()
 }
 
+/// The whole WAV: a 16-bit PCM header and the two tones with the pause.
 fn wav_bytes(first: f64, second: f64) -> Vec<u8> {
     let mut samples = tone(first);
     samples.extend(std::iter::repeat_n(0.0, TONE_PAUSE));
@@ -385,6 +454,7 @@ fn wav_bytes(first: f64, second: f64) -> Vec<u8> {
     wav
 }
 
+/// Re-reads the sources until all reach the target or the deadline passes.
 fn settle(mic: &MicToggle, target: bool, ids: &HashSet<i64>) -> Result<Vec<Source>, MicError> {
     let deadline = Instant::now() + VERIFY_TIMEOUT;
     loop {
@@ -399,6 +469,7 @@ fn settle(mic: &MicToggle, target: bool, ids: &HashSet<i64>) -> Result<Vec<Sourc
     }
 }
 
+/// The `status` JSON, in the same format as the script (keys in order, raw UTF-8).
 fn status_json(items: &[Source]) -> String {
     let muted = if items.is_empty() {
         "null".to_string()
@@ -411,7 +482,7 @@ fn status_json(items: &[Source]) -> String {
             format!(
                 "{{\"id\": {}, \"name\": {}, \"muted\": {}, \"running\": {}, \"priority\": {}}}",
                 s.id,
-                crate::python_json::string(&s.name, false),
+                featheryone::python_json::string(&s.name, false),
                 match s.muted {
                     Some(value) => value.to_string(),
                     None => "null".to_string(),
@@ -427,6 +498,8 @@ fn status_json(items: &[Source]) -> String {
     )
 }
 
+/// Runs a program, waits for it and returns (succeeded, exit code, stdout). A thread drains
+/// the pipe while the deadline is checked, so not even a full pw-dump blocks the wait.
 fn capture(
     program: &Path,
     args: &[&str],
@@ -469,6 +542,7 @@ fn capture(
     }
 }
 
+/// The spawn error in the shape the Python exception would have.
 fn spawn_error(name: &str, error: std::io::Error) -> MicError {
     match error.kind() {
         std::io::ErrorKind::NotFound => MicError::NotFound(name.to_string()),
@@ -477,6 +551,7 @@ fn spawn_error(name: &str, error: std::io::Error) -> MicError {
     }
 }
 
+/// The invalid-JSON message, in the form the script's json.loads would print.
 fn json_message(text: &str, error: &serde_json::Error) -> String {
     if text.trim().is_empty()
         || !matches!(
@@ -492,7 +567,7 @@ fn json_message(text: &str, error: &serde_json::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{decide, names_of, report, sources, status_json, wav_bytes, Source};
+    use super::{decide, muted_in, names_of, report, sources, status_json, wav_bytes, Source};
 
     fn source(id: i64, name: &str, muted: Option<bool>, running: bool, priority: i64) -> Source {
         Source {
@@ -518,7 +593,7 @@ mod tests {
             {"type": "PipeWire:Interface:Node", "id": 13, "info": {"props": {"media.class": "Audio/Sink"}}}
         ]);
         let found = sources(dump.as_array().unwrap());
-        assert_eq!(found.len(), 2, "virtual e sink ficam de fora");
+        assert_eq!(found.len(), 2, "virtual and sink nodes are left out");
         assert_eq!(found[0].name, "b");
         assert_eq!(found[1].name, "a");
         let no_props = serde_json::json!([
@@ -528,6 +603,35 @@ mod tests {
         assert_eq!(sources(no_props.as_array().unwrap())[0].muted, None);
         assert_eq!(sources(no_props.as_array().unwrap())[0].priority, 0);
         assert_eq!(sources(no_props.as_array().unwrap())[0].name, "node 14");
+    }
+
+    #[test]
+    fn muted_in_is_true_only_when_every_physical_input_is_muted() {
+        let node = |id: i64, mute: serde_json::Value| {
+            serde_json::json!({"type": "PipeWire:Interface:Node", "id": id,
+                "info": {"state": "idle", "params": {"Props": [{"mute": mute}]},
+                         "props": {"media.class": "Audio/Source", "node.nick": "x"}}})
+        };
+        let none: Vec<serde_json::Value> = vec![];
+        assert_eq!(muted_in(&none), None);
+        assert_eq!(
+            muted_in(&[node(1, true.into()), node(2, true.into())]),
+            Some(true)
+        );
+        assert_eq!(
+            muted_in(&[node(1, true.into()), node(2, false.into())]),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn wpctl_output_decides_the_mute_and_empty_output_is_no_reading() {
+        assert_eq!(super::wpctl_muted("Volume: 0.40 [MUTED]\n"), Some(true));
+        assert_eq!(super::wpctl_muted("Volume: 1.00\n"), Some(false));
+        assert_eq!(super::wpctl_muted("  \n"), None);
+        assert_eq!(super::all_muted(&[Some(true), Some(true)]), Some(true));
+        assert_eq!(super::all_muted(&[Some(true), None]), Some(false));
+        assert_eq!(super::all_muted(&[]), None);
     }
 
     #[test]
@@ -542,23 +646,23 @@ mod tests {
 
     #[test]
     fn names_fit_one_line() {
-        assert_eq!(names_of(&["um"]), "um");
-        assert_eq!(names_of(&["um", "dois"]), "um and dois");
-        assert_eq!(names_of(&["um", "dois", "três"]), "um and 2 more");
+        assert_eq!(names_of(&["one"]), "one");
+        assert_eq!(names_of(&["one", "two"]), "one and two");
+        assert_eq!(names_of(&["one", "two", "three"]), "one and 2 more");
     }
 
     #[test]
     fn report_tells_what_stayed_wrong() {
         let after = [
-            source(1, "boa", Some(true), false, 0),
-            source(2, "ruim", Some(false), false, 0),
+            source(1, "good", Some(true), false, 0),
+            source(2, "bad", Some(false), false, 0),
         ];
         assert_eq!(
             report(true, &after),
             (
                 "warn",
                 "The microphone did not change everywhere",
-                "Still open: ruim.".to_string(),
+                "Still open: bad.".to_string(),
                 "warning"
             )
         );
@@ -572,12 +676,12 @@ mod tests {
             )
         );
         assert_eq!(
-            report(true, &[source(1, "boa", Some(true), false, 0)]),
-            ("info", "Microphone muted", "boa".to_string(), "mic_off")
+            report(true, &[source(1, "good", Some(true), false, 0)]),
+            ("info", "Microphone muted", "good".to_string(), "mic_off")
         );
         assert_eq!(
-            report(false, &[source(1, "boa", Some(false), false, 0)]),
-            ("info", "Microphone unmuted", "boa".to_string(), "mic")
+            report(false, &[source(1, "good", Some(false), false, 0)]),
+            ("info", "Microphone on", "good".to_string(), "mic")
         );
     }
 
@@ -585,14 +689,17 @@ mod tests {
     fn status_json_keeps_the_script_format() {
         let items = [
             source(40, "Blue  Yeti", Some(false), true, 100),
-            source(41, "Câm de mesa USB", None, false, 900),
+            source(41, "Desk Cam USB", None, false, 900),
         ];
         assert_eq!(
             status_json(&items),
-            "{\"muted\": false, \"sources\": [{\"id\": 40, \"name\": \"Blue  Yeti\", \"muted\": false, \"running\": true, \"priority\": 100}, {\"id\": 41, \"name\": \"Câm de mesa USB\", \"muted\": null, \"running\": false, \"priority\": 900}]}"
+            "{\"muted\": false, \"sources\": [{\"id\": 40, \"name\": \"Blue  Yeti\", \"muted\": false, \"running\": true, \"priority\": 100}, {\"id\": 41, \"name\": \"Desk Cam USB\", \"muted\": null, \"running\": false, \"priority\": 900}]}"
         );
         assert_eq!(status_json(&[]), "{\"muted\": null, \"sources\": []}");
-        assert_eq!(crate::python_json::string("a\"b", false), "\"a\\\"b\"");
+        assert_eq!(
+            featheryone::python_json::string("a\"b", false),
+            "\"a\\\"b\""
+        );
     }
 
     #[test]

@@ -1,0 +1,15 @@
+[package]
+name = "featheryone-integrity"
+description = "FeatheryOne integrity rules: the desired state of the home directory, verified on events and reapplied when it drifts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+featheryone = { path = "../featheryone" }
+serde = { version = "1.0.229", features = ["derive"] }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+tempfile = "3.27.0"

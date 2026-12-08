@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "updated": "2026-11-19",
-  "about": "Lock for the local FeatheryOne build. Order = build order. Edit together with patches/; use build.py verify.",
+  "updated": "2026-12-07",
+  "about": "Lock file for the local FeatheryOne build. Order = build order. Edit it together with patches/; use build.py verify.",
   "components": [
     {
       "name": "hyprwayland-scanner",
@@ -23,7 +23,7 @@
         "version": "0.4.6"
       },
       "status": "installed",
-      "note": "Nobara's 0.4.2 generates zero-size arrays that GCC 16 rejects"
+      "note": "Nobara's 0.4.2 generates zero-length arrays that GCC 16 rejects"
     },
     {
       "name": "hyprutils",
@@ -167,7 +167,7 @@
         "version": "5.5.1"
       },
       "status": "installed",
-      "note": "Nobara only has Lua 5.4; Hyprland 0.57 needs >=5.5 <5.6",
+      "note": "Nobara only ships Lua 5.4; Hyprland 0.57 requires >=5.5 <5.6",
       "pc_file": "prefix=/usr/local\nexec_prefix=${prefix}\nlibdir=${exec_prefix}/lib64\nincludedir=${prefix}/include\n\nName: Lua\nDescription: An Extensible Extension Language\nVersion: 5.5.1\nRequires:\nLibs: -L${libdir} -llua -lm -ldl\nCflags: -I${includedir}\n"
     },
     {
@@ -228,7 +228,9 @@
         "-DNO_SYSTEMD=OFF"
       ],
       "patches": [
-        "hyprland-screenshare-ds-stale.patch"
+        "hyprland-screenshare-ds-stale.patch",
+        "hyprland-dnd-action-negotiation.patch",
+        "hyprland-dnd-drop-before-source.patch"
       ],
       "submodules": true,
       "check": {
@@ -295,8 +297,8 @@
       "source": "git",
       "dir": "quickshell",
       "url": "https://github.com/quickshell-mirror/quickshell.git",
-      "ref": "v0.3.1",
-      "commit": "1a4716cde794a59928d9d9fc15f2afc7a95de360",
+      "ref": "v0.3.2-11-g9b0f339",
+      "commit": "9b0f339b19057f4731bf3b48293307d7ef241671",
       "build": "cmake",
       "args": [
         "-DCMAKE_BUILD_TYPE=Release",
@@ -312,10 +314,10 @@
           "qs",
           "--version"
         ],
-        "expect": "1a4716cde794a59928d9d9fc15f2afc7a95de360"
+        "expect": "9b0f339b1905"
       },
       "status": "installed",
-      "note": "flags RECONSTRUCTED (the build dir from 2026-09-09 is gone): ldd shows jemalloc/pipewire/pam/polkit and no crash handler; the rest is default. Confirm on the next build."
+      "note": "flags RECONSTRUCTED (the original build dir is gone): ldd shows jemalloc/pipewire/pam/polkit and no crash handler; the rest is default. Confirm on the next build."
     },
     {
       "name": "libcava",
@@ -337,7 +339,7 @@
         "version": "1.0.0"
       },
       "status": "installed",
-      "note": "installed by meson (buildm/meson-logs), not by the autotools of build-caelestia-deps.sh"
+      "note": "installed by meson (buildm/meson-logs), not by the autotools step of build-caelestia-deps.sh"
     },
     {
       "name": "m3shapes",
@@ -358,7 +360,7 @@
         "path": "/usr/lib64/qt6/qml/M3Shapes/libm3shapesplugin.so"
       },
       "status": "installed",
-      "note": "flags RECONSTRUCTED: the old build dir (prefix /usr + INSTALL_QMLDIR=usr/lib/qt6/qml) would install to /usr/usr; the module in use is at /usr/lib64/qt6/qml"
+      "note": "flags RECONSTRUCTED: the old build dir (prefix /usr + INSTALL_QMLDIR=usr/lib/qt6/qml) would install into /usr/usr; the module in use lives in /usr/lib64/qt6/qml"
     },
     {
       "name": "hyprland-guiutils",
@@ -397,7 +399,7 @@
         "-DINSTALL_QSCONFDIR=etc/xdg/quickshell/caelestia"
       ],
       "patches": [
-        "(applied as local changes in the build clone; no patch file is shipped)"
+        "(local changes in the clone itself; mirror in FeatheryOne/mirror/patches/caelestia-shell)"
       ],
       "status": "managed",
       "managed_by": "desktop-auto-update"

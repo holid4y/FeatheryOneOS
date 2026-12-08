@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Panel</string>
+
+    <string name="nothing_playing">Nothing playing</string>
+    <string name="no_title">Untitled</string>
+
+    <string name="offline_title">Looking for the PC</string>
+    <string name="offline_title_unpaired">Pair the tablet with the PC</string>
+    <string name="offline_retry">No response from the PC. Retrying in %1$d s.</string>
+    <string name="offline_retrying">No response from the PC. Retrying now.</string>
+    <string name="offline_retry_hint">Check that the tablet is on the same Wi-Fi as the PC and that the PC is on.</string>
+    <string name="offline_unauthorized">The PC did not recognize this tablet. Retrying in %1$d s.</string>
+    <string name="offline_unauthorized_now">The PC did not recognize this tablet. Retrying now.</string>
+    <string name="offline_unauthorized_hint">Plug in the USB cable once so the PC can pair the panel again.</string>
+    <string name="offline_unpaired">This tablet has not been paired with the PC yet.</string>
+    <string name="offline_unpaired_hint">Plug in the USB cable once: the PC opens the panel, and after that it works over Wi-Fi.</string>
+</resources>

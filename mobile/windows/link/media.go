@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	// Formats Go decodes without ffmpeg.
 	_ "image/gif"
 	_ "image/jpeg"
 
@@ -29,6 +30,9 @@ import (
 	_ "golang.org/x/image/webp"
 )
 
+// Media runs ffmpeg and ffprobe. Where they live is up to whoever assembles the service (on
+// Windows, a FeatheryOne folder, the PATH or whatever Medal installs); without them, clips and
+// videos have no thumbnail and no duration, but they still list and play.
 type Media struct {
 	Find    func() (ffmpeg, ffprobe string)
 	Command func(ctx context.Context, name string, args ...string) *exec.Cmd
@@ -48,6 +52,7 @@ func (m *Media) command(ctx context.Context, name string, args ...string) *exec.
 	return exec.CommandContext(ctx, name, args...)
 }
 
+// probeData is the ffprobe -of json output, with only what the service uses.
 type probeData struct {
 	Streams []struct {
 		CodecType string            `json:"codec_type"`
@@ -55,6 +60,7 @@ type probeData struct {
 		Width     int               `json:"width"`
 		Height    int               `json:"height"`
 		Rate      string            `json:"r_frame_rate"`
+		PixFmt    string            `json:"pix_fmt"`
 		Channels  int               `json:"channels"`
 		Tags      map[string]string `json:"tags"`
 	} `json:"streams"`
@@ -71,7 +77,7 @@ func (m *Media) probe(path string) (*probeData, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	out, err := m.command(ctx, ffprobe, "-v", "error", "-show_entries",
-		"format=duration:stream=codec_type,codec_name,width,height,r_frame_rate,channels:stream_tags=title,handler_name",
+		"format=duration:stream=codec_type,codec_name,width,height,r_frame_rate,pix_fmt,channels:stream_tags=title,handler_name",
 		"-of", "json", path).Output()
 	if err != nil {
 		return nil, false
@@ -92,11 +98,16 @@ func (p *probeData) duration() *float64 {
 	return &d
 }
 
+// ---------------------------------------------------------------- thumbnails
+
 var thumbSizes = []int{128, 256, 512, 1024}
 
+// goImages are the formats the service decodes itself; every other image goes through ffmpeg.
 var goImages = map[string]bool{"image/jpeg": true, "image/png": true, "image/gif": true, "image/bmp": true,
 	"image/webp": true, "image/tiff": true}
 
+// Thumbs stores PNG thumbnails in a service folder. The key includes the file's path, date and
+// size, so a changed file gets a new thumbnail on its own; old ones are removed by pruning.
 type Thumbs struct {
 	Dir   string
 	Media *Media
@@ -127,6 +138,7 @@ func (t *Thumbs) Can(mime string) bool {
 	return false
 }
 
+// Get returns the PNG that fits in a square of size pixels, generating it if needed.
 func (t *Thumbs) Get(path string, info os.FileInfo, mime string, size int) ([]byte, bool) {
 	if !t.Can(mime) {
 		return nil, false
@@ -149,7 +161,7 @@ func (t *Thumbs) Get(path string, info os.FileInfo, mime string, size int) ([]by
 	if _, err := os.Stat(failed); err == nil {
 		return nil, false
 	}
-
+	// Two requests for the same thumbnail: the second waits and reuses the first one's result.
 	t.mu.Lock()
 	lock, ok := t.working[name]
 	if !ok {
@@ -171,7 +183,7 @@ func (t *Thumbs) Get(path string, info os.FileInfo, mime string, size int) ([]by
 	data, err := t.generate(path, mime, box)
 	<-t.slots
 	if err != nil {
-		Log.Warn("thumbnail of " + filepath.Base(path) + ": " + err.Error())
+		Log.Warn("thumbnail for " + filepath.Base(path) + ": " + err.Error())
 		os.MkdirAll(filepath.Dir(failed), 0o755)
 		os.WriteFile(failed, nil, 0o644)
 		return nil, false
@@ -184,6 +196,7 @@ func (t *Thumbs) Get(path string, info os.FileInfo, mime string, size int) ([]by
 	return data, true
 }
 
+// prune keeps each size at 4000 thumbnails at most, deleting the oldest.
 func (t *Thumbs) prune(dir string) {
 	t.mu.Lock()
 	t.writes++
@@ -227,7 +240,9 @@ func (t *Thumbs) generate(path, mime string, box int) ([]byte, error) {
 	scale := fmt.Sprintf("scale='min(iw,%d)':'min(ih,%d)':force_original_aspect_ratio=decrease", box, box)
 	tries := [][]string{{"-i", path, "-vf", "thumbnail=50," + scale}}
 	if strings.HasPrefix(mime, "video/") {
-
+		// A few seconds into the video: the first frame is usually black or the start of a fade.
+		// The thumbnail filter picks the most representative of the next 30 frames. A video shorter
+		// than that falls back to the second attempt, from the start.
 		tries = [][]string{{"-ss", "3", "-i", path, "-an", "-vf", "thumbnail=30," + scale},
 			{"-i", path, "-an", "-vf", "thumbnail=30," + scale}}
 	}
@@ -244,6 +259,7 @@ func (t *Thumbs) generate(path, mime string, box int) ([]byte, error) {
 	return nil, fmt.Errorf("ffmpeg did not produce the image")
 }
 
+// goThumb shrinks the image to fit the square, never enlarging it, already rotated as the photo was taken.
 func goThumb(path string, box int) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -254,7 +270,7 @@ func goThumb(path string, box int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-
+	// A huge photo would take hundreds of MB decoded; those go through ffmpeg.
 	if cfg.Width*cfg.Height > 60_000_000 {
 		return nil, fmt.Errorf("image too large to decode here")
 	}
@@ -289,6 +305,7 @@ func goThumb(path string, box int) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
+// jpegOrientation reads the EXIF Orientation tag (0x0112); 1 when there is none.
 func jpegOrientation(r io.Reader) int {
 	head := make([]byte, 128<<10)
 	n, _ := io.ReadFull(r, head)
@@ -347,6 +364,7 @@ func exifOrientation(tiff []byte) int {
 	return 1
 }
 
+// orient applies the EXIF orientation (2 to 8: mirrors and 90° rotations).
 func orient(src *image.RGBA, o int) image.Image {
 	if o <= 1 || o > 8 {
 		return src

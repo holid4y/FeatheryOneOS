@@ -1,3 +1,8 @@
+//! System status for other programs: the same JSON (schema 1) as the Python
+//! `feathery status --json`, without sudo and without network. Reads the state files that the
+//! backups, the snapshots and the updater write; computes nothing they have not already
+//! recorded.
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -6,16 +11,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Map, Value};
 
 pub const ALL_PARTS: &str = "backup,home_backup,snapshots,auto_update,git";
-
+/// Backup destinations, in the order `feathery` uses.
 const DESTINATIONS: [&str; 2] = ["disco", "servidor"];
 const SNAPSHOTS_MAX_AGE: Duration = Duration::from_secs(600);
 const SNAPSHOTS_WARNING: &str =
     "snapshots: the list in /run/featheryone/snapshots.json is missing or older than 10 min";
 
+/// Where the status reads from. `from_env` uses the same paths as the Python `feathery`.
 pub struct Sources {
     pub home: PathBuf,
     pub repo: PathBuf,
-
+    /// List the root unit writes to `/run/featheryone/snapshots.json`.
     pub snapshots: PathBuf,
 }
 
@@ -24,7 +30,7 @@ impl Sources {
         let home = PathBuf::from(std::env::var_os("HOME").filter(|h| !h.is_empty())?);
         let repo = std::env::var_os("FEATHERYONE_REPO")
             .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".local/share/featheryone/system"));
+            .unwrap_or_else(|| home.join("Documents/FeatheryOne"));
         let snapshots = std::env::var_os("FEATHERYONE_SNAPSHOTS_JSON")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/run/featheryone/snapshots.json"));
@@ -40,6 +46,7 @@ impl Sources {
     }
 }
 
+/// Builds the JSON with the requested parts (comma-separated; unknown names are ignored).
 pub fn build(src: &Sources, parts: &str) -> Value {
     let parts: Vec<&str> = parts.split(',').collect();
     let has = |p: &str| parts.contains(&p);
@@ -98,19 +105,17 @@ pub fn build(src: &Sources, parts: &str) -> Value {
         out.insert("auto_update".into(), json!({ "pending": names }));
     }
     if has("git") {
-        let _ = fs::create_dir_all(&src.repo);
-        if src.repo.join(".git").exists() {
-            let last = git(&src.repo, &["log", "-1", "--format=%cI"])
-                .map(|o| o.trim().to_owned())
-                .filter(|s| !s.is_empty());
-            out.insert(
-                "git".into(),
-                json!({
-                    "public_dirty": dirty(&src.repo),
-                    "public_last": last,
-                }),
-            );
-        }
+        let last = git(&src.repo, &["log", "-1", "--format=%cI"])
+            .map(|o| o.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        out.insert(
+            "git".into(),
+            json!({
+                "public_dirty": dirty(&src.repo),
+                "public_last": last,
+                "private_dirty": dirty(&src.repo.join("private")),
+            }),
+        );
     }
     out.insert("warnings".into(), json!(warnings));
     Value::Object(out)
@@ -120,6 +125,7 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
 }
 
+/// `{"destinations": {...}}` from a state file; missing or corrupt = empty.
 fn destinations(path: &Path) -> Map<String, Value> {
     match read_json(path) {
         Some(Value::Object(mut m)) => match m.remove("destinations") {
@@ -137,7 +143,8 @@ fn field(entry: Option<&Value>, key: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn truthy(v: &Value) -> bool {
+/// Truthiness in the Python sense, which is how `feathery` and the health check read the JSON.
+pub fn truthy(v: &Value) -> bool {
     match v {
         Value::Null => false,
         Value::Bool(b) => *b,
@@ -148,6 +155,8 @@ fn truthy(v: &Value) -> bool {
     }
 }
 
+/// `backup.serverOptional` from `settings.json` (default: false). Unreadable means the
+/// default, with a warning.
 fn server_optional(home: &Path) -> bool {
     let path = home.join(".config/featheryone/settings.json");
     let Ok(text) = fs::read_to_string(&path) else {
@@ -207,7 +216,7 @@ fn snapshots(path: &Path, warnings: &mut Vec<String>) -> Value {
         .iter()
         .filter(|s| s.get("kind").and_then(Value::as_str) == Some("pre-dnf"))
         .count();
-
+    // Newest first; ties keep the file order, like Python's stable sort.
     list.sort_by(|a, b| created(b).total_cmp(&created(a)));
     let items: Vec<Value> = list
         .iter()
@@ -248,16 +257,10 @@ fn dirty(repo: &Path) -> Option<usize> {
     git(repo, &["status", "--porcelain"]).map(|s| s.lines().count())
 }
 
-pub fn git_text(repo: &Path) -> String {
-    git(repo, &["log", "-1", "--format=%h %cs %s"])
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "no commits yet".to_owned())
-}
-
+/// Local time broken into fields, and the offset from UTC in seconds.
 fn local_tm(secs: i64) -> (libc::tm, i64) {
     let t = secs as libc::time_t;
-
+    // SAFETY: `localtime_r` only writes to the `tm` we pass; zeroed is a valid `tm` value.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe { libc::localtime_r(&t, &mut tm) };
     let offset = tm.tm_gmtoff;
@@ -276,6 +279,7 @@ fn date_time(tm: &libc::tm) -> String {
     )
 }
 
+/// Like Python's `datetime.now().isoformat(timespec="seconds")`: local time, no timezone.
 pub fn local_naive(t: SystemTime) -> String {
     let secs = t
         .duration_since(UNIX_EPOCH)
@@ -283,6 +287,7 @@ pub fn local_naive(t: SystemTime) -> String {
     date_time(&local_tm(secs).0)
 }
 
+/// Like `datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")`: with the timezone.
 fn local_offset(ts: f64) -> String {
     let (tm, offset) = local_tm(ts.floor() as i64);
     let sign = if offset < 0 { '-' } else { '+' };

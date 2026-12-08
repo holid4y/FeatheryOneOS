@@ -271,6 +271,6 @@ mod tests {
             paren_digits("chromium(1234)-+-{thr}(12a)──(56)\n"),
             vec!["1234".to_string(), "56".to_string()]
         );
-        assert!(paren_digits("sem parênteses").is_empty());
+        assert!(paren_digits("no parens").is_empty());
     }
 }

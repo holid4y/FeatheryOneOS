@@ -1,4 +1,5 @@
 #!/usr/bin/python3
+"""Derive the palette from a Waywallen image, video, or scene/web preview."""
 import fcntl
 import io
 import json
@@ -14,8 +15,20 @@ import tomllib
 
 h = Path.home()
 CAELESTIA_PY = h/'.local/share/pipx/venvs/caelestia/bin/python'
+# Same as `caelestia wallpaper -f FRAME`, but colourful wallpapers get the
+# "content" variant: Material's scheme built to match an image (primary keeps
+# the seed's chroma, tertiary is an analogous hue, surfaces carry its tint).
+# Caelestia's smart mode picks "tonalspot" for them, which caps the chroma and
+# leaves every wallpaper in the same pastels. The rest of smart mode stays:
+# light/dark from the wallpaper's brightness, "neutral" for near-grey ones.
+#
+# Multi-colour wallpapers: stock Material derives every role from one seed, so
+# secondary is a greyed primary and the terminal/named colours (red, yellow,
+# blue...) are rotated up to 100 deg onto the primary. When the image has more
+# distinct accents, secondary and tertiary take the 2nd and 3rd ones and each
+# terminal/named colour leans towards the nearest accent while keeping its own
+# identity. Single-accent wallpapers keep the stock behaviour.
 SET_WALLPAPER = '''
-
 import shutil
 import sys
 from pathlib import Path
@@ -23,6 +36,9 @@ from caelestia.utils import wallpaper
 STATE = {"content": False, "seed": None, "extra": [], "all": []}
 import json as _json, os as _os, re as _re
 def _featheryone_palette():
+    # FeatheryOne settings (~/.config/featheryone/settings.json, "palette" key). With no file or an
+    # invalid value, everything behaves as it always did. The preview (`feathery palette preview`)
+    # overrides values through the FEATHERY_PALETTE_OVERRIDE variable, without writing anything.
     try:
         p = _json.load(open(_os.path.expanduser("~/.config/featheryone/settings.json"))).get("palette", {})
         p = p if isinstance(p, dict) else {}
@@ -50,9 +66,13 @@ def opts(wall, cache):
         o["variant"] = "content"
     if FP["lightDark"] != "auto":
         o["mode"] = FP["lightDark"]
+    # extra accents (multicolour) only in the content variant, with multicolour on and no custom colour
     STATE["content"] = o["variant"] == "content" and FP["multicolor"] and not FP["seed"]
     return o
 wallpaper.get_smart_opts = opts
+# "content" makes primaryContainer the seed's own tone; a neon/pastel seed
+# (tone ~90) or a near-black one pushes primary to pure white/black for
+# contrast and the whole theme loses its accent. Keep the seed mid-tone.
 from materialyoucolor.hct import Hct
 from materialyoucolor.quantize import ImageQuantizeCelebi
 from materialyoucolor.palettes.tonal_palette import TonalPalette
@@ -65,6 +85,8 @@ def hue_dist(a, b):
     return min(d, 360 - d)
 
 def small(image, side=1280):
+    """Copy of at most 1280 px to quantize (the frame is native-size because of the Caelestia lock
+    screen; the palette comes out the same and the cost does not grow with the resolution)."""
     from PIL import Image
     im = Image.open(image)
     if max(im.size) <= side:
@@ -74,6 +96,9 @@ def small(image, side=1280):
     im.save(out)
     return out
 def image_accents(image, n=4, min_share=0.03, sep=40):
+    """Distinct accent colours, most prominent first: the strongest quantized
+    colour (share x chroma) of each hue region holding at least min_share of
+    the image's colourful pixels."""
     q = ImageQuantizeCelebi(str(small(image)), 1, 128)
     total = sum(q.values())
     cols = [(h, p / total) for h, p in ((Hct.from_int(c), p) for c, p in q.items()) if h.chroma >= 16 and 12 < h.tone < 98.5]
@@ -91,6 +116,7 @@ def image_accents(image, n=4, min_share=0.03, sep=40):
 score = material.get_score_for_image
 def mid_tone(image, cache_base):
     if FP["seed"]:
+        # custom colour (palette.mode = custom): the seed is the chosen colour, at the same mid tone
         s = Hct.from_int(int("ff" + FP["seed"][1:], 16))
         STATE["extra"], STATE["all"] = [], []
         return Hct.from_hct(s.hue, s.chroma, min(max(s.tone, 30.0), 65.0))
@@ -125,6 +151,9 @@ gen.get_scheme = multi_seed_scheme
 
 stock_harmonize = gen.harmonize
 def harmonize(from_hct, to_hct, tone_boost):
+    # Move part of the way to the nearest accent (75% within 20 deg, nothing
+    # past 50 deg) so red stays red and yellow/green stay apart; colours with
+    # no accent nearby only get a faint tint towards the primary.
     if len(STATE["all"]) < 2:
         return stock_harmonize(from_hct, to_hct, tone_boost)
     near = min(STATE["all"], key=lambda a: hue_dist(a.hue, from_hct.hue))
@@ -137,10 +166,14 @@ def harmonize(from_hct, to_hct, tone_boost):
     return Hct.from_hct(hue, from_hct.chroma, from_hct.tone * (1 + tone_boost))
 gen.harmonize = harmonize
 
+# Caelestia caches the colours per image/variant; drop the "content" entry so
+# the accents are always recomputed with the code above.
 stock_colours = material.get_colours_for_image
 def fresh_colours(image=None, scheme=None):
     from caelestia.utils.paths import compute_hash, scheme_cache_dir, wallpaper_thumbnail_path
     image = image or wallpaper_thumbnail_path
+    # With the FeatheryOne options (variant, seed, multicolour) the same frame can yield a
+    # different palette: recompute every cached variant (the image's score.json stays).
     base = scheme_cache_dir / compute_hash(image)
     if base.is_dir():
         for d in base.iterdir():
@@ -149,6 +182,8 @@ def fresh_colours(image=None, scheme=None):
     return stock_colours(image, scheme)
 material.get_colours_for_image = fresh_colours
 if sys.argv[1] == "--preview":
+    # Compute only. Does not change the Caelestia wallpaper or write scheme.json: the Scheme
+    # mode/variant setters write, so only the internal attributes are changed, in memory.
     from caelestia.utils.scheme import get_scheme
     from caelestia.utils.paths import compute_hash, wallpapers_cache_dir
     frame = Path(sys.argv[2]).resolve()
@@ -163,6 +198,7 @@ else:
 '''
 
 def frame_stats(path):
+    """YLOW/YHIGH/SATAVG per frame (ffmpeg signalstats)."""
     out = subprocess.run(['ffmpeg', '-loglevel', 'error', '-i', str(path), '-vf', 'signalstats,metadata=print:file=-', '-f', 'null', '-'], capture_output=True, text=True, timeout=30).stdout
     frames, cur = [], {}
     for line in out.splitlines():
@@ -176,9 +212,13 @@ def frame_stats(path):
     return frames
 
 def is_blank(st):
+    # Fade-in/black frames: no tonal range. Caelestia's scorer recurses
+    # forever on an image without any colour (RecursionError).
     return st.get('YHIGH', 0) - st.get('YLOW', 0) < 8 and st.get('SATAVG', 0) < 2
 
 def is_flat(path):
+    """No shape at all: noise or a flat colour (luminance deviation at 32x18 < 4).
+    Catches a wrongly decoded layer, which is_blank (tonal range only) lets through."""
     raw = subprocess.run(['ffmpeg', '-loglevel', 'error', '-i', str(path), '-vf', 'scale=32:18:flags=area,format=gray',
                           '-frames:v', '1', '-f', 'rawvideo', '-'], capture_output=True, timeout=30).stdout
     if len(raw) < 32 * 18:
@@ -187,6 +227,7 @@ def is_flat(path):
     return (sum((b - mean) ** 2 for b in raw) / len(raw)) ** 0.5 < 4
 
 def best_frame(source, output):
+    """Most colourful non-blank frame among up to 40 sampled ones."""
     with tempfile.TemporaryDirectory(prefix='wallpaper-scan-', dir=cache) as scan:
         subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', '-i', str(source), '-vf', "select='not(mod(n\\,6))',scale=1280:1280:force_original_aspect_ratio=decrease", '-fps_mode', 'vfr', '-frames:v', '40', str(Path(scan)/'f%03d.png')], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
         scored = []
@@ -200,6 +241,7 @@ def best_frame(source, output):
         return True
 
 class SceneFiles:
+    """Files of a Wallpaper Engine scene: scene.pkg (PKGV) or an unpacked dir."""
     def __init__(self, path):
         self.dir, self.pkg, self.index = None, None, {}
         if path.is_file() and path.suffix == '.pkg':
@@ -226,6 +268,8 @@ class SceneFiles:
         return p.read_bytes() if p.is_file() else None
 
 def tex_image(data):
+    """First mip of a .tex as ('file', bytes) for an embedded PNG/JPG/MP4 or
+    ('rgba', w, h, bytes) for raw RGBA8888. DXT and LZ4 textures: None."""
     r = io.BytesIO(data)
     def cstr():
         out = b''
@@ -251,6 +295,8 @@ def tex_image(data):
     payload = r.read(i32())
     if lz4:
         return None
+    # Embedded file without the FreeImage flag (e.g. an MP4 video texture in TEXB0004):
+    # recognise it by its header, otherwise the video bytes become "pixels" (grey noise).
     if (freeimage != -1 or payload[4:8] == b'ftyp' or payload[:8] == b'\x89PNG\r\n\x1a\n'
             or payload[:3] == b'\xff\xd8\xff' or payload[:4] == b'GIF8'
             or (payload[:4] == b'RIFF' and payload[8:12] == b'WEBP')):
@@ -260,16 +306,30 @@ def tex_image(data):
     return None
 
 def vec(value, n):
+    # a script-animated property comes as {'script': ..., 'value': '1 1 1'}: use the base value
     if isinstance(value, dict):
         value = value.get('value')
     parts = [float(x) for x in str(value).split()] if value is not None else []
     return (parts + [1.0] * n)[:n]
 
-PALETTE_SCALE = 'scale=1920:1920:force_original_aspect_ratio=decrease'
+PALETTE_SCALE = 'scale=1920:1920:force_original_aspect_ratio=decrease'   # the Caelestia lock screen uses this frame: native size, no upscaling
+# --fullres OUT [WxH]: still image for the login screen, filled and cropped to the requested
+# size (the main monitor's); without a size it keeps the wallpaper's resolution. Leaves the palette alone.
 FULLRES = Path(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[1] == '--fullres' else None
-FINAL = 'scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080' if FULLRES else PALETTE_SCALE
+FULLRES_SIZE = sys.argv[3].split('x') if FULLRES and len(sys.argv) > 3 else None
+if FULLRES_SIZE:
+    _w, _h = (int(v) for v in FULLRES_SIZE)
+    FINAL = f'scale={_w}:{_h}:force_original_aspect_ratio=increase,crop={_w}:{_h}'
+elif FULLRES:
+    FINAL = 'null'
+else:
+    FINAL = PALETTE_SCALE
 
 def scene_frame(path, output, work, final=PALETTE_SCALE):
+    """Composite the large image layers of a scene (no effects/particles).
+    Scene previews are often a crop or an older version of the wallpaper;
+    the layers are what Waywallen actually draws. False when the scene
+    can't be rebuilt this way (other texture formats, no full-screen layer)."""
     files = SceneFiles(path)
     raw = files.read('scene.json')
     if not raw:
@@ -328,9 +388,10 @@ def scene_frame(path, output, work, final=PALETTE_SCALE):
             and not is_flat(output))
 
 if len(sys.argv) > 1 and sys.argv[1] == '--preview':
+    # FeatheryOne settings: the colours the options would give, without applying them (uses the last palette frame).
     frame = h/'.cache/caelestia/waywallen-frame.png'
     if not frame.exists():
-        raise SystemExit('sem quadro da paleta ainda: troque o wallpaper uma vez')
+        raise SystemExit('no palette frame yet: change the wallpaper once')
     with (h/'.cache/caelestia/waywallen-palette.lock').open('w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         r = subprocess.run([str(CAELESTIA_PY), '-c', SET_WALLPAPER, '--preview', str(frame)], capture_output=True, text=True, timeout=60)
@@ -371,6 +432,7 @@ with (cache/'waywallen-palette.lock').open('w') as lock:
     if not source.is_file():
         raise SystemExit(f'Wallpaper file unavailable: {source}')
     frame = cache/'waywallen-frame.png'
+    # A unique temporary output prevents reuse of an old frame on failed seeks.
     with tempfile.TemporaryDirectory(prefix='wallpaper-frame-', dir=cache) as temp:
         output = Path(temp)/'frame.png'
         seek = sys.argv[1] if len(sys.argv)>1 and not FULLRES else '10'
@@ -384,6 +446,8 @@ with (cache/'waywallen-palette.lock').open('w') as lock:
                 source = scene_path
             else:
                 output.unlink(missing_ok=True)
+        # Still-image inputs can produce no frame even when seeking to zero.
+        # Decode from the start without seeking for previews and video fallback.
         seeks = [] if composed else [seek, None] if kind == 'video' else [None]
         for at in seeks:
             seek_args = ['-ss', at] if at is not None else []
@@ -394,6 +458,7 @@ with (cache/'waywallen-palette.lock').open('w') as lock:
             if not composed:
                 raise SystemExit(f'Cannot extract wallpaper frame from {source}')
         if not composed and is_blank((frame_stats(output) or [{}])[0]) and not best_frame(source, output):
+            # Keep the current palette instead of failing the unit.
             print(f'Only blank frames in {source.name}; palette unchanged')
             raise SystemExit(0)
         if FULLRES:
@@ -403,6 +468,7 @@ with (cache/'waywallen-palette.lock').open('w') as lock:
     try:
         subprocess.run([str(CAELESTIA_PY), '-c', SET_WALLPAPER, str(frame)], check=True, timeout=40)
     except (OSError, subprocess.CalledProcessError) as e:
+        # Internal API moved (caelestia update, venv rebuilt): stock behaviour.
         print(f'content variant unavailable ({e}); using caelestia defaults', file=sys.stderr)
         subprocess.run(['caelestia', 'wallpaper', '-f', str(frame)], check=True, timeout=40)
     print('Palette derived from:', source.name)

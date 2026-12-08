@@ -1,9 +1,19 @@
 [workspace]
 resolver = "2"
-members = ["crates/featheryone", "crates/featheryone-root", "crates/featheryone-session", "crates/featheryd"]
+members = [
+    "crates/featheryone",
+    "crates/featheryone-root",
+    "crates/featheryone-session",
+    "crates/featheryone-health",
+    "crates/featheryone-integrity",
+    "crates/featheryone-dualboot",
+    "crates/featheryone-stream",
+    "crates/featheryone-panel",
+    "crates/featheryd",
+]
 
 [workspace.package]
-version = "1.0.0"
+version = "0.1.0"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -14,3 +24,9 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

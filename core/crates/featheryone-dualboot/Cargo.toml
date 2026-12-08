@@ -1,0 +1,21 @@
+[package]
+name = "featheryone-dualboot"
+description = "Linux/Windows dual-boot switch and the state that travels with it (os-switch, os-switch-sync, discord-vc) inside featheryd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+featheryone = { path = "../featheryone" }
+rustix = { version = "1.1.6", features = ["fs"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+toml = "1.2.3"
+tokio = { version = "1.54.1", features = ["io-util", "net", "process", "rt", "time"] }
+zbus = { version = "6.5.0", default-features = false, features = ["tokio"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["rt", "net", "io-util", "time"] }
+tempfile = "3.27.0"

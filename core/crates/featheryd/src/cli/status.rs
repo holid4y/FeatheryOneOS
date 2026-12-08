@@ -20,7 +20,7 @@ fn bytes(v: &Value) -> Option<String> {
     Some(format!("{size:.1} {}", units[unit]))
 }
 
-fn print_text(s: &Value, repo: &std::path::Path) {
+fn print_text(s: &Value) {
     let opt = |e: &Value| {
         if e["optional"] == true {
             " (optional)"
@@ -75,11 +75,12 @@ fn print_text(s: &Value, repo: &std::path::Path) {
         }
     }
     if let Some(git) = s["git"].as_object() {
-        if let Some(n) = git["public_dirty"].as_u64() {
-            println!(
+        match git["public_dirty"].as_u64() {
+            Some(n) => println!(
                 "git: {n} item(s) outside the last commit · last commit: {}",
-                status::git_text(repo)
-            );
+                text(&git["public_last"])
+            ),
+            None => println!("git: not a git repository"),
         }
     }
     for w in s["warnings"].as_array().into_iter().flatten() {
@@ -115,7 +116,7 @@ pub fn run(args: &[String]) -> u8 {
     if json {
         println!("{report}");
     } else {
-        print_text(&report, &sources.repo);
+        print_text(&report);
     }
     0
 }

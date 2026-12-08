@@ -1,45 +1,95 @@
 diff --git a/src/portals/Screencopy.cpp b/src/portals/Screencopy.cpp
-index c5b0baf..706d2ba 100644
+index c5b0baf..f69914b 100644
 --- a/src/portals/Screencopy.cpp
 +++ b/src/portals/Screencopy.cpp
-@@ -584,6 +584,12 @@ void CScreencopyPortal::SSession::initCallbacks() {
+@@ -583,9 +583,17 @@ void CScreencopyPortal::SSession::initCallbacks() {
+             const auto FMT = PSTREAM->isDMA ? sharingData.frameInfoDMA.fmt : sharingData.frameInfoSHM.fmt;
              if ((PSTREAM->pwVideoInfo.format != pwFromDrmFourcc(FMT) && PSTREAM->pwVideoInfo.format != pwStripAlpha(pwFromDrmFourcc(FMT))) ||
                  (PSTREAM->pwVideoInfo.size.width != sharingData.frameInfoDMA.w || PSTREAM->pwVideoInfo.size.height != sharingData.frameInfoDMA.h)) {
-                 Debug::log(LOG, "[sc] Incompatible formats, renegotiate stream");
-+                if (sharingData.frameInfoDMA.w != PSTREAM->renegW || sharingData.frameInfoDMA.h != PSTREAM->renegH || FMT != PSTREAM->renegFmt) {
-+                    PSTREAM->renegW        = sharingData.frameInfoDMA.w;
-+                    PSTREAM->renegH        = sharingData.frameInfoDMA.h;
-+                    PSTREAM->renegFmt      = FMT;
-+                    PSTREAM->dmaBufRetries = 0;
-+                }
+-                Debug::log(LOG, "[sc] Incompatible formats, renegotiate stream");
                  const auto EXPIRED = std::move(sharingData.frameCallback);
                  sharingData.status = FRAME_NONE;
++                // A window being resized changes size every frame: renegotiating each one floods
++                // the consumer with param changes until it drops the stream. Drop the frames
++                // (the consumer keeps showing the last good one) and renegotiate once the size
++                // has settled, at most once per target while the consumer catches up.
++                if (!PSTREAM->shouldRenegotiate(sharingData.frameInfoDMA.w, sharingData.frameInfoDMA.h, FMT)) {
++                    g_pPortalManager->m_sPortals.screencopy->queueNextShareFrame(this);
++                    return;
++                }
++                Debug::log(LOG, "[sc] Incompatible formats, renegotiate stream");
                  g_pPortalManager->m_sPortals.screencopy->m_pPipewire->updateStreamParam(PSTREAM);
-@@ -702,6 +708,12 @@ void CScreencopyPortal::SSession::initCallbacks() {
+                 if (!sharingData.frameCallback)
+                     g_pPortalManager->m_sPortals.screencopy->queueNextShareFrame(this);
+@@ -701,9 +709,17 @@ void CScreencopyPortal::SSession::initCallbacks() {
+             const auto FMT = PSTREAM->isDMA ? sharingData.frameInfoDMA.fmt : sharingData.frameInfoSHM.fmt;
              if ((PSTREAM->pwVideoInfo.format != pwFromDrmFourcc(FMT) && PSTREAM->pwVideoInfo.format != pwStripAlpha(pwFromDrmFourcc(FMT))) ||
                  (PSTREAM->pwVideoInfo.size.width != sharingData.frameInfoDMA.w || PSTREAM->pwVideoInfo.size.height != sharingData.frameInfoDMA.h)) {
-                 Debug::log(LOG, "[sc] Incompatible formats, renegotiate stream");
-+                if (sharingData.frameInfoDMA.w != PSTREAM->renegW || sharingData.frameInfoDMA.h != PSTREAM->renegH || FMT != PSTREAM->renegFmt) {
-+                    PSTREAM->renegW        = sharingData.frameInfoDMA.w;
-+                    PSTREAM->renegH        = sharingData.frameInfoDMA.h;
-+                    PSTREAM->renegFmt      = FMT;
-+                    PSTREAM->dmaBufRetries = 0;
-+                }
+-                Debug::log(LOG, "[sc] Incompatible formats, renegotiate stream");
                  const auto EXPIRED = std::move(sharingData.windowFrameCallback);
                  sharingData.status = FRAME_NONE;
++                // A window being resized changes size every frame: renegotiating each one floods
++                // the consumer with param changes until it drops the stream. Drop the frames
++                // (the consumer keeps showing the last good one) and renegotiate once the size
++                // has settled, at most once per target while the consumer catches up.
++                if (!PSTREAM->shouldRenegotiate(sharingData.frameInfoDMA.w, sharingData.frameInfoDMA.h, FMT)) {
++                    g_pPortalManager->m_sPortals.screencopy->queueNextShareFrame(this);
++                    return;
++                }
++                Debug::log(LOG, "[sc] Incompatible formats, renegotiate stream");
                  g_pPortalManager->m_sPortals.screencopy->m_pPipewire->updateStreamParam(PSTREAM);
+                 if (!sharingData.windowFrameCallback)
+                     g_pPortalManager->m_sPortals.screencopy->queueNextShareFrame(this);
+@@ -1678,6 +1694,31 @@ std::unique_ptr<SBuffer> CPipewireConnection::createBuffer(CPipewireConnection::
+     return pBuffer;
+ }
+ 
++bool CPipewireConnection::SPWStream::shouldRenegotiate(uint32_t w, uint32_t h, uint32_t fmt) {
++    const auto NOW = std::chrono::steady_clock::now();
++    if (w != seenW || h != seenH || fmt != seenFmt) {
++        seenW   = w;
++        seenH   = h;
++        seenFmt = fmt;
++        seenAt  = NOW;
++        return false;
++    }
++    if (NOW - seenAt < RENEGOTIATE_SETTLE)
++        return false;
++    const bool SAMETARGET = w == renegW && h == renegH && fmt == renegFmt;
++    if (SAMETARGET && NOW - renegAt < RENEGOTIATE_PATIENCE)
++        return false;
++    // a NEW size is a fresh negotiation and must not eat the DMA-BUF retry budget meant for a
++    // consumer that keeps rejecting modifiers
++    if (!SAMETARGET)
++        dmaBufRetries = 0;
++    renegW   = w;
++    renegH   = h;
++    renegFmt = fmt;
++    renegAt  = NOW;
++    return true;
++}
++
+ void CPipewireConnection::updateStreamParam(SPWStream* pStream) {
+     Debug::log(TRACE, "[pw] update stream params");
+ 
 diff --git a/src/portals/Screencopy.hpp b/src/portals/Screencopy.hpp
-index f57e83a..39c384d 100644
+index f57e83a..beb3b9f 100644
 --- a/src/portals/Screencopy.hpp
 +++ b/src/portals/Screencopy.hpp
-@@ -180,6 +180,10 @@ class CPipewireConnection {
+@@ -180,6 +180,16 @@ class CPipewireConnection {
          bool                                  isDMA              = false;
          uint32_t                              dmaBufRetries      = 0;
          bool                                  dmaBufFailed       = false;
-+        // last frame size/format that triggered a renegotiation; a NEW size
-+        // (window resize) is a fresh negotiation and must not eat the DMA-BUF
-+        // retry budget meant for a consumer that keeps rejecting modifiers.
++        // Renegotiation after a size/format change (window resize): the size must be stable for
++        // RENEGOTIATE_SETTLE before asking, and the same target is asked again only after
++        // RENEGOTIATE_PATIENCE (the consumer is still applying the previous request).
++        static constexpr std::chrono::milliseconds RENEGOTIATE_SETTLE{150};
++        static constexpr std::chrono::milliseconds RENEGOTIATE_PATIENCE{1000};
++        uint32_t                              seenW = 0, seenH = 0, seenFmt = 0;
++        std::chrono::steady_clock::time_point seenAt;
 +        uint32_t                              renegW = 0, renegH = 0, renegFmt = 0;
++        std::chrono::steady_clock::time_point renegAt;
++        bool                                  shouldRenegotiate(uint32_t w, uint32_t h, uint32_t fmt);
          bool                                  bufferRetryPending = false;
          uint64_t                              bufferGeneration   = 0;
  

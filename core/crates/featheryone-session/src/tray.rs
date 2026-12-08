@@ -478,7 +478,7 @@ mod tests {
             if asked.is_ok() {
                 return;
             }
-            assert!(Instant::now() < deadline, "o watcher não pediu o nome");
+            assert!(Instant::now() < deadline, "the watcher did not request the name");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -542,8 +542,8 @@ mod tests {
     async fn next_on(stream: &mut MessageStream) -> zbus::Message {
         tokio::time::timeout(Duration::from_secs(5), stream.next())
             .await
-            .expect("o sinal não chegou")
-            .expect("o fluxo acabou")
+            .expect("the signal did not arrive")
+            .expect("the stream ended")
             .expect("erro no fluxo")
     }
 
@@ -685,7 +685,7 @@ mod tests {
             if queued.contains(&ours_name) {
                 break;
             }
-            assert!(Instant::now() < deadline, "não entrei na fila do nome");
+            assert!(Instant::now() < deadline, "did not enter the name queue");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
@@ -722,7 +722,7 @@ mod tests {
             }
             assert!(
                 Instant::now() < deadline,
-                "o nome não voltou para quem esperava na fila"
+                "the name did not return to the queued caller"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -766,7 +766,7 @@ mod tests {
             if queued.contains(&second) {
                 break;
             }
-            assert!(Instant::now() < deadline, "o segundo não entrou na fila");
+            assert!(Instant::now() < deadline, "the second watcher did not enter the queue");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
@@ -786,7 +786,7 @@ mod tests {
                 )
                 .await
             else {
-                assert!(Instant::now() < deadline, "o segundo não assumiu o nome");
+                assert!(Instant::now() < deadline, "the second watcher did not take over the name");
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 continue;
             };
@@ -797,7 +797,7 @@ mod tests {
                 assert!(items.contains(&"org.waywallen.App/StatusNotifierItem".to_owned()));
                 break;
             }
-            assert!(Instant::now() < deadline, "a lista não veio: {items:?}");
+            assert!(Instant::now() < deadline, "the list did not arrive: {items:?}");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let _ = bus.kill();
