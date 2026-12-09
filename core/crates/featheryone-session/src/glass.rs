@@ -28,7 +28,7 @@ const TINT_ALPHA: u8 = 0x00;
 /// Redraws per second of the glass background when what is behind it changes (video wallpaper).
 /// Behind the blur 10 is indistinguishable from 30 and costs a third of the GPU (measured:
 /// 10% -> 5% with the animated wallpaper).
-const RESAMPLE_FPS: u32 = 10;
+const RESAMPLE_FPS: u32 = 40;
 /// Kitty background on liquid glass (with the plain glass kitty.conf applies, 0.88). With no blur
 /// in the middle of the glass, below this the text competes with the wallpaper. More open than
 /// the plain one so the lens edge shows.
@@ -334,7 +334,7 @@ mod tests {
         assert!(text.contains("if hl.plugin.hyprglass then"));
         assert!(text.contains("tint_color = 0x13131500"));
         assert!(text.contains("skip_opaque_windows = true"));
-        assert!(text.contains("live_resample_fps = 10"));
+        assert!(text.contains("live_resample_fps = 40"));
         assert!(text.contains(r#"preset = "feathery-shell""#));
         assert!(text.contains("fullscreen = true"));
         assert!(text.contains(r#"title = "^$""#));

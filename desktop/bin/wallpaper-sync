@@ -10,7 +10,7 @@ if [[ "${WALLPAPER_SYNC_TRIGGER:-}" == path ]]; then
 fi
 
 current_wallpaper() {
-    python3 -c 'import tomllib,sys; print(tomllib.load(open(sys.argv[1],"rb")).get("global",{}).get("last_wallpaper",""))' \
+    python3 -c 'import tomllib,sys; c=tomllib.load(open(sys.argv[1],"rb")); print(c.get("global",{}).get("last_wallpaper",""), sorted((k,v.get("last_wallpaper","")) for k,v in c.get("display",{}).items()))' \
         "$HOME/.config/waywallen/config.toml" 2>/dev/null
 }
 

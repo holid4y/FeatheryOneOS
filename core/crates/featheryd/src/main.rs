@@ -520,6 +520,14 @@ async fn run(options: Options) -> Result<(), DaemonError> {
             _ = int.recv() => break Ok(()),
         }
     };
+    // Tear down the PipeWire bus, panel and D-Bus connection explicitly before dropping local
+    // tasks (which hold `Rc<RefCell<Core>>` clones and would otherwise delay `Drop`).
+    {
+        let mut c = core.borrow_mut();
+        c.stream = None;
+        c.panel = None;
+        c.bus = None;
+    }
     let _ = fs::remove_file(&options.socket);
     result
 }

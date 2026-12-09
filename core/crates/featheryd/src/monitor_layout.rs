@@ -8,6 +8,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Duration;
 
 use featheryone::log::{log, Priority};
 use featheryone::monitors;
@@ -16,6 +17,9 @@ use serde_json::Value;
 use crate::Core;
 
 const MODULE: &str = "session";
+/// Settling wait after a Hyprland reload before restarting Waywallen's display client so its
+/// router registers the final native resolution instead of an initial EDID preferred mode.
+const WAYWALLEN_SETTLE: Duration = Duration::from_millis(600);
 
 pub fn layout_path() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
@@ -97,7 +101,17 @@ pub async fn sync(core: &Rc<RefCell<Core>>, requests: &Path) {
     let path = layout_path();
     let current = std::fs::read_to_string(&path).unwrap_or_default();
     let config = core.borrow().manifest.monitors.clone();
+    let (main_live, top_live) = monitors::resolve(&list, &config, &monitors::parse_lua(&current));
+    let both_names = main_live.zip(top_live).and_then(|(m, t)| {
+        Some((
+            m["name"].as_str()?.to_owned(),
+            t["name"].as_str()?.to_owned(),
+        ))
+    });
     let Some(text) = wanted(&list, &config, &current) else {
+        if let Some((main_name, top_name)) = both_names {
+            place_default_workspaces(core, requests, &main_name, &top_name).await;
+        }
         return;
     };
     if let Err(e) = write_atomic(&path, &text) {
@@ -127,7 +141,96 @@ pub async fn sync(core: &Rc<RefCell<Core>>, requests: &Path) {
             "monitors.reload-failed",
             &format!("Hyprland did not reload: {e}"),
         );
+        return;
     }
+    if let Some((main_name, top_name)) = both_names {
+        place_default_workspaces(core, requests, &main_name, &top_name).await;
+    }
+    refresh_waywallen(core, requests.to_path_buf());
+}
+
+/// When both monitors are connected, ensures workspace 1 lives on the main screen and workspace 2
+/// on the secondary screen (a workspace created while only one screen was active does not migrate
+/// on `reload` alone).
+async fn place_default_workspaces(
+    core: &Rc<RefCell<Core>>,
+    requests: &Path,
+    main_name: &str,
+    top_name: &str,
+) {
+    if core.borrow().shadow || core.borrow().game == Some(true) {
+        return;
+    }
+    let main_q = featheryone::python_json::string(main_name, true);
+    let top_q = featheryone::python_json::string(top_name, true);
+    let lua = format!(
+        "eval pcall(function() hl.dispatch(hl.dsp.workspace.move({{workspace=\"1\", monitor={main_q}}})) end); \
+         pcall(function() hl.dispatch(hl.dsp.workspace.move({{workspace=\"2\", monitor={top_q}}})) end); \
+         hl.dispatch(hl.dsp.focus({{monitor={top_q}}})); \
+         hl.dispatch(hl.dsp.focus({{workspace=\"2\", on_current_monitor=true}})); \
+         hl.dispatch(hl.dsp.focus({{monitor={main_q}}})); \
+         hl.dispatch(hl.dsp.focus({{workspace=\"1\", on_current_monitor=true}}))"
+    );
+    let _ = featheryone::hypr::ask(requests, &lua).await;
+}
+
+/// Restarts Waywallen after a real role/mode change in `monitors.lua` so its display router
+/// re-registers the output at the final resolution, preserving the paused state when game mode is
+/// active.
+fn refresh_waywallen(core: &Rc<RefCell<Core>>, requests: PathBuf) {
+    if core.borrow().shadow {
+        return;
+    }
+    let Some(bus) = core.borrow().bus.clone() else {
+        return;
+    };
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return;
+    };
+    tokio::task::spawn_local(async move {
+        let quit = bus
+            .call_method(
+                Some("org.waywallen.waywallen.Daemon"),
+                "/org/waywallen/waywallen/Daemon",
+                Some("org.waywallen.waywallen.Daemon1"),
+                "Quit",
+                &(),
+            )
+            .await;
+        if quit.is_err() {
+            return;
+        }
+        tokio::time::sleep(WAYWALLEN_SETTLE).await;
+        let cmd = format!(
+            "dispatch hl.dsp.exec_cmd(\"{}/.local/bin/waywallen-start\")",
+            home.display()
+        );
+        let _ = featheryone::hypr::ask(&requests, &cmd).await;
+        let game_mode = tokio::process::Command::new("qs")
+            .args(["-c", "caelestia", "ipc", "call", "gameMode", "isEnabled"])
+            .output()
+            .await
+            .ok()
+            .filter(|o| o.status.success())
+            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "true");
+        if game_mode {
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let paused = bus
+                    .call_method(
+                        Some("org.waywallen.waywallen.Daemon"),
+                        "/org/waywallen/waywallen/Daemon",
+                        Some("org.waywallen.waywallen.Daemon1"),
+                        "Pause",
+                        &(),
+                    )
+                    .await;
+                if paused.is_ok() {
+                    break;
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]

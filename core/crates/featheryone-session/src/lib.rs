@@ -7,6 +7,7 @@ pub mod cosmic;
 pub mod game;
 pub mod game_mode;
 pub mod glass;
+pub mod hdr;
 pub mod mic;
 pub mod peek;
 pub mod replay;

@@ -387,6 +387,20 @@ def scene_frame(path, output, work, final=PALETTE_SCALE):
     return (output.exists() and output.stat().st_size > 0 and not is_blank((frame_stats(output) or [{}])[0])
             and not is_flat(output))
 
+def main_display_wallpaper(conf):
+    """Wallpaper on the main monitor (per-monitor wallpapers in Waywallen): the palette always
+    follows the main display. The [display.layer-<md5>] key matches waywallen-layer-shell."""
+    import hashlib
+    try:
+        main = subprocess.run(['hypr-monitor', 'main'], capture_output=True, text=True, timeout=5).stdout.strip()
+        mons = json.loads(subprocess.run(['hyprctl', '-j', 'monitors'], capture_output=True, text=True, timeout=5).stdout)
+        m = next(x for x in mons if x.get('name') == main)
+        ident = f"name={m['name']}|description={m['description']} ({m['name']})|make={m['make']}|model={m['model']}"
+        key = 'layer-' + hashlib.md5(ident.encode()).hexdigest()
+        return conf.get('display', {}).get(key, {}).get('last_wallpaper')
+    except (OSError, ValueError, StopIteration, KeyError, subprocess.SubprocessError):
+        return None
+
 if len(sys.argv) > 1 and sys.argv[1] == '--preview':
     # FeatheryOne settings: the colours the options would give, without applying them (uses the last palette frame).
     frame = h/'.cache/caelestia/waywallen-frame.png'
@@ -404,7 +418,7 @@ cache.mkdir(parents=True, exist_ok=True)
 with (cache/'waywallen-palette.lock').open('w') as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
     conf = tomllib.loads((h/'.config/waywallen/config.toml').read_text())
-    item_id = conf.get('global', {}).get('last_wallpaper')
+    item_id = main_display_wallpaper(conf) or conf.get('global', {}).get('last_wallpaper')
     if not item_id:
         raise SystemExit('No active wallpaper')
     db = h/'.local/share/waywallen/waywallen-v2.db'

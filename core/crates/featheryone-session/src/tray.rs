@@ -478,7 +478,10 @@ mod tests {
             if asked.is_ok() {
                 return;
             }
-            assert!(Instant::now() < deadline, "the watcher did not request the name");
+            assert!(
+                Instant::now() < deadline,
+                "the watcher did not request the name"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
@@ -766,7 +769,10 @@ mod tests {
             if queued.contains(&second) {
                 break;
             }
-            assert!(Instant::now() < deadline, "the second watcher did not enter the queue");
+            assert!(
+                Instant::now() < deadline,
+                "the second watcher did not enter the queue"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
@@ -786,7 +792,10 @@ mod tests {
                 )
                 .await
             else {
-                assert!(Instant::now() < deadline, "the second watcher did not take over the name");
+                assert!(
+                    Instant::now() < deadline,
+                    "the second watcher did not take over the name"
+                );
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 continue;
             };
@@ -797,7 +806,10 @@ mod tests {
                 assert!(items.contains(&"org.waywallen.App/StatusNotifierItem".to_owned()));
                 break;
             }
-            assert!(Instant::now() < deadline, "the list did not arrive: {items:?}");
+            assert!(
+                Instant::now() < deadline,
+                "the list did not arrive: {items:?}"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let _ = bus.kill();

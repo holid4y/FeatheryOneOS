@@ -10,7 +10,7 @@ use featheryone::launch_env::find_in_path;
 use featheryone::manifest::Monitors;
 use featheryone_dualboot::discord::{self, RestoreTiming, StderrSink};
 use featheryone_session::{
-    game_mode, glass, mic, peek, replay, screenshot, tf2_focus, window_audio, workspace_cycle,
+    game_mode, glass, hdr, mic, peek, replay, screenshot, tf2_focus, window_audio, workspace_cycle,
 };
 
 /// Runs the shortcut with that name; `None` when the name is not a session shortcut.
@@ -44,6 +44,17 @@ pub fn run(name: &str, args: &[String]) -> Option<ExitCode> {
         "swappy-screenshot" => screenshot::run(&screenshot::Screenshot::default(), args),
         "tf2-focus-guard" => tf2_focus::run_env(&mut out, &mut err),
         "glass" => glass::run(&glass::Glass::default(), args, &mut err),
+        "hdr-toggle" => hdr::run(
+            &hdr::HdrToggle {
+                hyprctl: program("hyprctl"),
+                qs: program("qs"),
+                monitors: monitors(),
+                ..hdr::HdrToggle::default()
+            },
+            args.first().map(String::as_str),
+            &mut out,
+            &mut err,
+        ),
         "game-mode-hook" => game_mode::run(&game_mode::GameModeHook::default(), args, &mut err),
         "workspace-cycle" => {
             workspace_cycle::run(&workspace_cycle::WorkspaceCycle::default(), &mut err)

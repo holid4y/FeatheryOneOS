@@ -3,10 +3,11 @@
 //! its request socket, with no subprocess. The waits (20 s settling, screen unlocked, game
 //! closed) are left to the daemon, which has the events and the game state.
 
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use crate::rule::IntegrityError;
 
@@ -49,14 +50,28 @@ impl Shell {
 
 /// Dispatches the restart through Hyprland, the same `eval` the existing script uses, with no
 /// subprocess: the command goes to the request socket and the shell starts up inheriting the
-/// session environment.
+/// session environment. Reads the reply (`ok`) before closing so the compositor does not drop the
+/// client before processing the request.
 pub fn restart(socket: &Path) -> Result<(), IntegrityError> {
     let mut stream =
         UnixStream::connect(socket).map_err(IntegrityError::io("connect to Hyprland", socket))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     stream
         .write_all(b"eval hl.dispatch(hl.dsp.exec_cmd(\"caelestia shell -d\"))")
         .map_err(IntegrityError::io("dispatch the restart", socket))?;
     stream
         .shutdown(std::net::Shutdown::Write)
-        .map_err(IntegrityError::io("close the request", socket))
+        .map_err(IntegrityError::io("close the request", socket))?;
+    let mut reply = String::new();
+    stream
+        .read_to_string(&mut reply)
+        .map_err(IntegrityError::io("read Hyprland reply", socket))?;
+    let trimmed = reply.trim();
+    if !trimmed.is_empty() && trimmed != "ok" {
+        return Err(IntegrityError::io("Hyprland reply", socket)(
+            io::Error::other(trimmed.to_owned()),
+        ));
+    }
+    Ok(())
 }

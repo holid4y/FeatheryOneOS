@@ -88,16 +88,23 @@ fn same(a: &Value, b: &Value) -> bool {
     text(a, "name") == text(b, "name")
 }
 
+/// Physical enabled output: ignores `disabled` and virtual outputs (`FALLBACK`/`HEADLESS`), which
+/// appear briefly (~1 s) while a monitor drops HPD on a FreeSync/OSD toggle.
+fn is_physical_enabled(monitor: &Value) -> bool {
+    if monitor["disabled"].as_bool() == Some(true) {
+        return false;
+    }
+    let name = text(monitor, "name");
+    !name.is_empty() && name != "FALLBACK" && !name.starts_with("HEADLESS")
+}
+
 /// The main and the top monitor among the enabled ones in `j/monitors`.
 pub fn resolve<'a>(
     monitors: &'a [Value],
     config: &Monitors,
     previous: &Previous,
 ) -> (Option<&'a Value>, Option<&'a Value>) {
-    let enabled: Vec<&Value> = monitors
-        .iter()
-        .filter(|m| m["disabled"].as_bool() != Some(true))
-        .collect();
+    let enabled: Vec<&Value> = monitors.iter().filter(|m| is_physical_enabled(m)).collect();
     let main = enabled
         .iter()
         .find(|m| is_model(m, &config.main))
@@ -385,5 +392,20 @@ mod tests {
         assert_eq!(best_mode(&fast24()), "1920x1080@143.98");
         assert_eq!(best_mode(&json!({})), "");
         assert_eq!(parse_mode("bogus"), None);
+    }
+
+    #[test]
+    fn virtual_fallback_outputs_are_ignored_during_hotplug() {
+        let config = Monitors::default();
+        let fallback = monitor("FALLBACK", "", "", 60.0, 1920, 1080);
+        let headless = monitor("HEADLESS-1", "", "headless", 60.0, 1920, 1080);
+        assert_eq!(
+            names(resolve(
+                &[fallback, headless],
+                &config,
+                &Previous::default()
+            )),
+            (None, None)
+        );
     }
 }

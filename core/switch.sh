@@ -39,6 +39,7 @@ STOP_NOW=(
 LINKS=(
     mic-toggle hypr-peek-desktop hypr-window-audio swappy-screenshot gsr-replay gsr-replay-saved
     os-switch os-switch-sync discord-vc pc-health hypr-monitor workspace-cycle game-mode-hook glass
+    hdr-toggle
 )
 # D-Bus services the core serves: activation now starts featheryd.
 DBUS_NAMES=(com.system76.CosmicSettingsDaemon org.freedesktop.FileManager1 org.kde.StatusNotifierWatcher)
